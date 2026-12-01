@@ -965,6 +965,9 @@ device_extensions_for_arch(uint32_t arch)
    ext.EXT_shader_viewport_index_layer = csf_ext_for_arch(arch);
    ext.EXT_inline_uniform_block = iub_for_arch(arch);
    ext.EXT_subgroup_size_control = subgroup_size_control_for_arch(arch);
+   /* v7: secondaries are replayed into the primary (vk_cmd_queue), so
+    * inline draws next to vkCmdExecuteCommands need nothing. */
+   ext.KHR_maintenance7 = arch == 7;
    ext.KHR_shader_terminate_invocation = vk13_shader_features_for_arch(arch);
    ext.KHR_zero_initialize_workgroup_memory = vk13_shader_features_for_arch(arch);
    ext.EXT_image_robustness = vk13_shader_features_for_arch(arch);
@@ -1317,6 +1320,9 @@ get_features(struct vk_features *f, uint32_t arch)
    if (iub_for_arch(arch)) {
       f->inlineUniformBlock = true;
       f->descriptorBindingInlineUniformBlockUpdateAfterBind = true;
+   }
+   if (arch == 7) {
+      f->maintenance7 = true;
    }
    if (subgroup_size_control_for_arch(arch)) {
       f->subgroupSizeControl = true;
@@ -1784,6 +1790,25 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    if (null_descriptor_for_arch(pdev->arch)) {
       props->robustStorageBufferAccessSizeAlignment = 4;
       props->robustUniformBufferAccessSizeAlignment = 16;
+   }
+
+   /* VK_KHR_maintenance7 (v7): the per-set dynamic buffer limits. */
+   if (pdev->arch == 7) {
+      props->robustFragmentShadingRateAttachmentAccess = false;
+      props->separateDepthStencilAttachmentAccess = false;
+      props->maxDescriptorSetTotalUniformBuffersDynamic =
+         props->maxDescriptorSetUniformBuffersDynamic;
+      props->maxDescriptorSetTotalStorageBuffersDynamic =
+         props->maxDescriptorSetStorageBuffersDynamic;
+      props->maxDescriptorSetTotalBuffersDynamic =
+         props->maxDescriptorSetUniformBuffersDynamic + props->maxDescriptorSetStorageBuffersDynamic;
+      props->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic =
+         props->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic;
+      props->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic =
+         props->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic;
+      props->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic =
+         props->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic +
+         props->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic;
    }
 
    /* VK_EXT_subgroup_size_control (subgroup_size_control_for_arch). */

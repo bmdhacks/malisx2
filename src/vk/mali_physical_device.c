@@ -965,6 +965,14 @@ device_extensions_for_arch(uint32_t arch)
    ext.EXT_shader_viewport_index_layer = csf_ext_for_arch(arch);
    ext.EXT_inline_uniform_block = iub_for_arch(arch);
    ext.EXT_subgroup_size_control = subgroup_size_control_for_arch(arch);
+   /* v7: each pipeline already compiles from its own robustness state
+    * (mali_pipeline.c); the sampler's border color goes through the
+    * texture's swizzle in hardware; a 2D view of a 3D image picks one Z
+    * slice; A4R4G4B4 and A4B4G4R4 are in the v7 format table. */
+   ext.EXT_pipeline_robustness = arch == 7;
+   ext.EXT_border_color_swizzle = arch == 7;
+   ext.EXT_image_2d_view_of_3d = arch == 7;
+   ext.EXT_4444_formats = arch == 7;
    ext.KHR_shader_terminate_invocation = vk13_shader_features_for_arch(arch);
    ext.KHR_zero_initialize_workgroup_memory = vk13_shader_features_for_arch(arch);
    ext.EXT_image_robustness = vk13_shader_features_for_arch(arch);
@@ -1317,6 +1325,15 @@ get_features(struct vk_features *f, uint32_t arch)
    if (iub_for_arch(arch)) {
       f->inlineUniformBlock = true;
       f->descriptorBindingInlineUniformBlockUpdateAfterBind = true;
+   }
+   if (arch == 7) {
+      f->pipelineRobustness = true;
+      f->borderColorSwizzle = true;
+      f->borderColorSwizzleFromImage = true;
+      f->image2DViewOf3D = true;
+      f->sampler2DViewOf3D = true;
+      f->formatA4R4G4B4 = true;
+      f->formatA4B4G4R4 = true;
    }
    if (subgroup_size_control_for_arch(arch)) {
       f->subgroupSizeControl = true;
@@ -1784,6 +1801,19 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    if (null_descriptor_for_arch(pdev->arch)) {
       props->robustStorageBufferAccessSizeAlignment = 4;
       props->robustUniformBufferAccessSizeAlignment = 16;
+   }
+
+   /* VK_EXT_pipeline_robustness (v7): what a pipeline gets without
+    * robustness. Storage buffers and images are checked only when asked
+    * for; uniform buffers and vertex inputs always are (the hardware's
+    * UBO and attribute buffer bounds). */
+   if (pdev->arch == 7) {
+      props->defaultRobustnessStorageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+      props->defaultRobustnessUniformBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+      props->defaultRobustnessVertexInputs =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+      props->defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
    }
 
    /* VK_EXT_subgroup_size_control (subgroup_size_control_for_arch). */

@@ -883,6 +883,14 @@ mali_gfx_homogeneous_constant(unsigned mask, const float *consts)
    return true;
 }
 
+/* The baked words the current draw uses: repacked from the dynamic state
+ * (mali_gfx_update_dirty) when the pipeline leaves any state dynamic. */
+static inline const struct mali_gfx_baked *
+mali_gfx_cur_baked(const struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline *p)
+{
+   return p->bind.dynamic ? &cmd->gfx.draw.dyn_baked : &p->baked;
+}
+
 /* The address of the blend shader for render target `i`, 0 if there is
  * none (compile failure, logged). */
 static inline uint64_t
@@ -900,7 +908,8 @@ mali_gfx_blend_shader_for(struct mali_cmd_buffer *cmd, const struct mali_graphic
       addr = p->blend_shader[i].addr;
    } else {
       struct mali_blend_shader_key key;
-      MALI_PER_ARCH(blend_shader_key_init)(&key, &p->baked, i, format, samples, &p->fs->info);
+      MALI_PER_ARCH(blend_shader_key_init)(&key, mali_gfx_cur_baked(cmd, p), i, format, samples,
+                                           &p->fs->info);
       if (MALI_PER_ARCH(blend_shader_get)(cmd->dev, &key, &addr) != VK_SUCCESS) {
          static bool warned;
          if (!warned) {
@@ -937,7 +946,7 @@ static inline uint32_t
 mali_gfx_blend_select(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline *p,
                       uint32_t count, uint64_t *shader, bool *opaque_fallback)
 {
-   const struct mali_gfx_baked *bk = &p->baked;
+   const struct mali_gfx_baked *bk = mali_gfx_cur_baked(cmd, p);
    const struct mali_render_state *r = &cmd->gfx.render;
    const float *consts = cmd->vk.dynamic_graphics_state.cb.blend_constants;
 
@@ -984,7 +993,7 @@ mali_gfx_blend(struct mali_cmd_buffer *cmd, uint32_t *count_out)
 {
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
    const struct mali_graphics_pipeline *p = d->pipeline;
-   const struct mali_gfx_baked *bk = &p->baked;
+   const struct mali_gfx_baked *bk = mali_gfx_cur_baked(cmd, p);
    const struct mali_render_state *r = &cmd->gfx.render;
    const uint32_t count = r->rt_count;
 

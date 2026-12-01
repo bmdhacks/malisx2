@@ -355,7 +355,7 @@ emit_blend_descs(struct mali_cmd_buffer *cmd, void *out, uint32_t count, uint64_
 {
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
    const struct mali_graphics_pipeline *p = d->pipeline;
-   const struct mali_gfx_baked *bk = &p->baked;
+   const struct mali_gfx_baked *bk = mali_gfx_cur_baked(cmd, p);
    const struct mali_render_state *r = &cmd->gfx.render;
 
    uint64_t shader[MALI_MAX_RTS] = {0};

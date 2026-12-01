@@ -115,6 +115,16 @@ rt_formats(enum pipe_format f, uint32_t *writeback, uint32_t *internal, uint32_t
       *internal = MALI_COLOR_BUFFER_INTERNAL_FORMAT_RAW8 + util_logbase2_ceil(bits) - 3;
       *writeback = raw_writeback_format(bits);
    }
+#if PAN_ARCH == 7
+   /* The A1B5G5R5 writeback lays out A, B, G, R from bit 0 itself: it takes
+    * the logical channels (only R and B swap for pipe A1R5G5B5). */
+   if (bf->internal && *writeback == MALI_COLOR_FORMAT_A1B5G5R5) {
+      sw[0] = f == PIPE_FORMAT_A1R5G5B5_UNORM ? PIPE_SWIZZLE_Z : PIPE_SWIZZLE_X;
+      sw[1] = PIPE_SWIZZLE_Y;
+      sw[2] = f == PIPE_FORMAT_A1R5G5B5_UNORM ? PIPE_SWIZZLE_X : PIPE_SWIZZLE_Z;
+      sw[3] = PIPE_SWIZZLE_W;
+   }
+#endif
    /* Mali channel numbers are the pipe swizzle values. */
    *swizzle = sw[0] | sw[1] << 3 | sw[2] << 6 | sw[3] << 9;
 }

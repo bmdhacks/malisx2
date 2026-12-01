@@ -965,6 +965,13 @@ device_extensions_for_arch(uint32_t arch)
    ext.EXT_shader_viewport_index_layer = csf_ext_for_arch(arch);
    ext.EXT_inline_uniform_block = iub_for_arch(arch);
    ext.EXT_subgroup_size_control = subgroup_size_control_for_arch(arch);
+   /* v7: the pipeline words are rebaked from the dynamic state when a
+    * pipeline leaves any state dynamic (mali_pipeline_state.c reads rs,
+    * ms, cb and ds from it), blend descriptors and shaders included
+    * (mali_gfx_cur_baked). panvk's subset; depth clip enable is the
+    * bake's vk_rasterization_state_depth_clip_enable. */
+   ext.EXT_extended_dynamic_state3 = arch == 7;
+   ext.EXT_depth_clip_enable = arch == 7;
    ext.KHR_shader_terminate_invocation = vk13_shader_features_for_arch(arch);
    ext.KHR_zero_initialize_workgroup_memory = vk13_shader_features_for_arch(arch);
    ext.EXT_image_robustness = vk13_shader_features_for_arch(arch);
@@ -1317,6 +1324,18 @@ get_features(struct vk_features *f, uint32_t arch)
    if (iub_for_arch(arch)) {
       f->inlineUniformBlock = true;
       f->descriptorBindingInlineUniformBlockUpdateAfterBind = true;
+   }
+   if (arch == 7) {
+      f->depthClipEnable = true;
+      f->extendedDynamicState3DepthClampEnable = true;
+      f->extendedDynamicState3SampleMask = true;
+      f->extendedDynamicState3AlphaToCoverageEnable = true;
+      f->extendedDynamicState3LogicOpEnable = true;
+      f->extendedDynamicState3ColorBlendEnable = true;
+      f->extendedDynamicState3ColorBlendEquation = true;
+      f->extendedDynamicState3ColorWriteMask = true;
+      f->extendedDynamicState3DepthClipEnable = true;
+      f->extendedDynamicState3LineRasterizationMode = true;
    }
    if (subgroup_size_control_for_arch(arch)) {
       f->subgroupSizeControl = true;

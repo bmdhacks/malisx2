@@ -716,13 +716,29 @@ ubo_std_layout_for_arch(uint32_t arch)
  * compute and fragment shaders: fp32 add, mul, fma, min, max and compares
  * into and on denormals, ties, -0, inf and NaN; fp16 subnormals through
  * 16-bit storage loads and stores, packHalf2x16 and unpackHalf2x16).
- * Reported as preserving, as panvk reports v7; the flush-to-zero and
- * round-toward-zero modes are not claimed, as they are not checked here.
+ * Reported as preserving, as panvk reports v7. The flush-to-zero modes
+ * (the shader descriptor's flush_to_zero_mode, ftz_mode in mali_shader.c,
+ * with Mesa's f16<->f32 conversions following it since 8be438c5) and
+ * round-toward-zero (kraid's per-instruction rounding) pass the CTS
+ * float_controls groups on the G31 and G52, so they are claimed too, as is
+ * VK_KHR_shader_float_controls2.
  * Vita3K builds subnormal halves in software on every F16 pack when a
  * driver does not say it preserves them.
  */
 static bool
 float_controls_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/*
+ * Scalar block layout and variable pointers on v7: storage buffers are
+ * 64-bit global addresses there (ssbo_addr_format), so any offset and any
+ * pointer into a storage buffer is a plain address. Checked with the CTS
+ * on the G31 and G52.
+ */
+static bool
+v7_buffer_layout_for_arch(uint32_t arch)
 {
    return arch == 7;
 }
@@ -959,6 +975,8 @@ device_extensions_for_arch(uint32_t arch)
     * rounding modes follow the shader's execution modes (panvk v9+). */
    ext.KHR_shader_float_controls =
       float_controls_for_arch(arch) || csf_ext_for_arch(arch);
+   ext.KHR_shader_float_controls2 = float_controls_for_arch(arch);
+   ext.EXT_scalar_block_layout = v7_buffer_layout_for_arch(arch);
    /* gl_Layer from the vertex shader is the tiler's layer index
     * (mali_pipeline_state.c), gl_ViewportIndex a pass per viewport
     * (multiViewport). */
@@ -1212,8 +1230,10 @@ get_features(struct vk_features *f, uint32_t arch)
        * loop counts (mali_cmd_draw_indirect.c). Variable pointers: the
        * buffer address formats are panvk's, which offers them. */
       .shaderDrawParameters = csf_ext_for_arch(arch),
-      .variablePointers = csf_ext_for_arch(arch),
-      .variablePointersStorageBuffer = csf_ext_for_arch(arch),
+      .variablePointers = csf_ext_for_arch(arch) || v7_buffer_layout_for_arch(arch),
+      .variablePointersStorageBuffer = csf_ext_for_arch(arch) || v7_buffer_layout_for_arch(arch),
+      .scalarBlockLayout = v7_buffer_layout_for_arch(arch),
+      .shaderFloatControls2 = float_controls_for_arch(arch),
 
       /* VK_EXT_rasterization_order_attachment_access, every arch: the
        * draw descriptor's Flags 0 word (mali_pipeline_state.c) carries
@@ -1750,6 +1770,10 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .shaderDenormPreserveFloat32 = float_controls_for_arch(p->arch_major),
       .shaderRoundingModeRTEFloat16 = float_controls_for_arch(p->arch_major),
       .shaderRoundingModeRTEFloat32 = float_controls_for_arch(p->arch_major),
+      .shaderRoundingModeRTZFloat16 = float_controls_for_arch(p->arch_major),
+      .shaderRoundingModeRTZFloat32 = float_controls_for_arch(p->arch_major),
+      .shaderDenormFlushToZeroFloat16 = float_controls_for_arch(p->arch_major),
+      .shaderDenormFlushToZeroFloat32 = float_controls_for_arch(p->arch_major),
 
       /* VK_EXT_provoking_vertex: the hardware bit is per render pass, not
        * per pipeline (panvk reports the same). */

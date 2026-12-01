@@ -65,6 +65,7 @@
 #include "util/hash_table.h"
 #include "util/os_time.h"
 #include "util/simple_mtx.h"
+#include "util/shader_stats.h"
 
 #include "mali_compiler.h"
 #include "mali_measure.h"
@@ -126,13 +127,110 @@ pipeline_cmd_bind(struct vk_command_buffer *cmd, struct vk_pipeline *pipeline)
    MALI_PER_ARCH(cmd_bind_pipeline)(container_of(cmd, struct mali_cmd_buffer, vk), pipeline);
 }
 
+/* ---------------------------------------------------------------------- */
+/* VK_KHR_pipeline_executable_properties                                   */
+
+/* One executable per compiled program: the vertex shader (and its IDVS
+ * varying shader, a separate program), the fragment shader, the compute
+ * shader. */
+struct mali_executable {
+   const struct mali_shader *s;
+   bool vary;
+};
+
+static uint32_t
+pipeline_executables(struct vk_pipeline *vp, struct mali_executable out[3])
+{
+   uint32_t n = 0;
+   if (vp->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      out[n++] = (struct mali_executable){mali_compute_pipeline(vp)->cs, false};
+      return n;
+   }
+   const struct mali_graphics_pipeline *p = mali_graphics_pipeline(vp);
+   if (p->vs) {
+      out[n++] = (struct mali_executable){p->vs, false};
+      if (p->vs->info.vs.secondary_enable)
+         out[n++] = (struct mali_executable){p->vs, true};
+   }
+   if (p->fs)
+      out[n++] = (struct mali_executable){p->fs, false};
+   return n;
+}
+
+static VkResult
+pipeline_get_executable_properties(struct vk_device *vk_dev, struct vk_pipeline *vp,
+                                   uint32_t *executable_count,
+                                   VkPipelineExecutablePropertiesKHR *properties)
+{
+   VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutablePropertiesKHR, out, properties,
+                          executable_count);
+   struct mali_executable exe[3];
+   const uint32_t n = pipeline_executables(vp, exe);
+   for (uint32_t i = 0; i < n; i++) {
+      const mesa_shader_stage stage = exe[i].s->stage;
+      vk_outarray_append_typed(VkPipelineExecutablePropertiesKHR, &out, props) {
+         props->stages = mesa_to_vk_shader_stage(stage);
+         props->subgroupSize = vk_dev->physical->properties.subgroupSize;
+         if (exe[i].vary) {
+            VK_COPY_STR(props->name, "Vertex shader (varyings)");
+            VK_COPY_STR(props->description, "IDVS varying shader of the vertex stage");
+         } else {
+            const char *name = stage == MESA_SHADER_VERTEX     ? "Vertex shader"
+                               : stage == MESA_SHADER_FRAGMENT ? "Fragment shader"
+                                                               : "Compute shader";
+            VK_COPY_STR(props->name, name);
+            VK_COPY_STR(props->description, exe[i].s->info.vs.secondary_enable &&
+                                               stage == MESA_SHADER_VERTEX
+                                               ? "IDVS position shader of the vertex stage"
+                                               : name);
+         }
+      }
+   }
+   return vk_outarray_status(&out);
+}
+
+static VkResult
+pipeline_get_executable_statistics(struct vk_device *vk_dev, struct vk_pipeline *vp,
+                                   uint32_t executable_index, uint32_t *statistic_count,
+                                   VkPipelineExecutableStatisticKHR *statistics)
+{
+   VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutableStatisticKHR, out, statistics,
+                          statistic_count);
+   struct mali_executable exe[3];
+   const uint32_t n = pipeline_executables(vp, exe);
+   if (executable_index >= n)
+      return vk_outarray_status(&out);
+   const struct pan_stats *stats = exe[executable_index].vary
+                                      ? &exe[executable_index].s->info.stats_idvs_varying
+                                      : &exe[executable_index].s->info.stats;
+   if (stats->isa == PAN_STAT_BIFROST)
+      vk_add_bifrost_stats(out, &stats->bifrost);
+   return vk_outarray_status(&out);
+}
+
+static VkResult
+pipeline_get_internal_representations(
+   struct vk_device *vk_dev, struct vk_pipeline *vp, uint32_t executable_index,
+   uint32_t *internal_representation_count,
+   VkPipelineExecutableInternalRepresentationKHR *internal_representations)
+{
+   *internal_representation_count = 0;
+   return VK_SUCCESS;
+}
+
 static const struct vk_pipeline_ops graphics_pipeline_ops = {
    .destroy = graphics_pipeline_destroy,
+   .get_executable_properties = pipeline_get_executable_properties,
+   .get_executable_statistics = pipeline_get_executable_statistics,
+   .get_internal_representations = pipeline_get_internal_representations,
    .cmd_bind = pipeline_cmd_bind,
 };
 
 static const struct vk_pipeline_ops compute_pipeline_ops = {
    .destroy = compute_pipeline_destroy,
+   .get_executable_properties = pipeline_get_executable_properties,
+   .get_executable_statistics = pipeline_get_executable_statistics,
+   .get_internal_representations = pipeline_get_internal_representations,
    .cmd_bind = pipeline_cmd_bind,
 };
 

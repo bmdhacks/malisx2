@@ -27,6 +27,22 @@ endforeach
 libpanfrost_pixel_format = libpanfrost_pixel_format_by_arch['@0@'.format(pan_arch)]
 idep_pan_format = idep_pan_format_by_arch['@0@'.format(pan_arch)]
 
+# Mesa's u-interleaved tiling helpers, for VK_EXT_host_image_copy
+# (vk/mali_host_copy.c).
+_libpanfrost_tiling = static_library(
+  'pan-tiling',
+  files(mesa_src / 'panfrost' / 'shared' / 'pan_tiling.c'),
+  include_directories : [inc_src, inc_include, inc_panfrost],
+  c_args : [mesa_c_args, '-O3'],
+  dependencies : idep_mesautil,
+  gnu_symbol_visibility : 'hidden',
+  build_by_default : false,
+)
+idep_pan_tiling = declare_dependency(
+  link_with : _libpanfrost_tiling,
+  include_directories : include_directories('../../../../mesa/src/panfrost/shared'),
+)
+
 # Mesa's pandecode for v9 (decode.c and decode_jm.c, the job-chain path),
 # for host tests only: never linked into the driver. Tests of the v9 job
 # manager hand it the fake kernel's memory to dump a submitted chain.

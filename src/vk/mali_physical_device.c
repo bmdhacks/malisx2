@@ -26,6 +26,7 @@
 #include "util/os_misc.h"
 #include "util/os_time.h"
 #include "model/pan_model.h"
+#include "panfrost/compiler/bifrost/bi_quirks.h"
 #include "vk_alloc.h"
 #include "vk_limits.h"
 #include "vk_util.h"
@@ -965,6 +966,11 @@ device_extensions_for_arch(uint32_t arch)
    ext.EXT_shader_viewport_index_layer = csf_ext_for_arch(arch);
    ext.EXT_inline_uniform_block = iub_for_arch(arch);
    ext.EXT_subgroup_size_control = subgroup_size_control_for_arch(arch);
+   /* v7: every subgroup operation Mesa's Bifrost compiler lowers to ballot
+    * and read_invocation (bifrost_nir.c), as panvk offers. */
+   ext.EXT_shader_subgroup_ballot = arch == 7;
+   ext.EXT_shader_subgroup_vote = arch == 7;
+   ext.KHR_shader_subgroup_rotate = arch == 7;
    ext.KHR_shader_terminate_invocation = vk13_shader_features_for_arch(arch);
    ext.KHR_zero_initialize_workgroup_memory = vk13_shader_features_for_arch(arch);
    ext.EXT_image_robustness = vk13_shader_features_for_arch(arch);
@@ -1317,6 +1323,11 @@ get_features(struct vk_features *f, uint32_t arch)
    if (iub_for_arch(arch)) {
       f->inlineUniformBlock = true;
       f->descriptorBindingInlineUniformBlockUpdateAfterBind = true;
+   }
+   if (arch == 7) {
+      /* Rotate lowers to shuffle (bifrost_nir.c). */
+      f->shaderSubgroupRotate = true;
+      f->shaderSubgroupRotateClustered = true;
    }
    if (subgroup_size_control_for_arch(arch)) {
       f->subgroupSizeControl = true;
@@ -1927,7 +1938,16 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->maxDescriptorSetStorageBuffers = 1u << 12;
       props->maxDescriptorSetSampledImages = UINT16_MAX;
       props->maxDescriptorSetStorageImages = 1u << 8;
-      props->subgroupSize = 8;
+      /* The warp width: 8 lanes from arch 7.2 (G52, G76), 4 before it (G31
+       * and G51 at 7.0), as the compiler lowers subgroups for this GPU
+       * (bifrost_subgroup_size). */
+      props->subgroupSize = bifrost_subgroup_size(7, pdev->model);
+      props->subgroupSupportedOperations =
+         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+         VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+         VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
+         VK_SUBGROUP_FEATURE_ROTATE_BIT | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
 
       /* VK_MALISX2_descriptor_indexing (get_descriptor_indexing_features):
        * the limits start as the ordinary ones; per-stage ones are raised

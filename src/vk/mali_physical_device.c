@@ -1103,7 +1103,7 @@ maintenance5_for_arch(uint32_t arch)
 static bool
 executable_properties_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* VK_EXT_pipeline_robustness: each pipeline stage compiles from its own

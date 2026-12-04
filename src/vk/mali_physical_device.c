@@ -1013,6 +1013,9 @@ device_extensions_for_arch(uint32_t arch)
    ext.KHR_shader_expect_assume = arch == 7;
    ext.KHR_shader_subgroup_uniform_control_flow = arch == 7;
    ext.KHR_maintenance5 = arch == 7;
+   /* v7: each program's statistics from Mesa's Bifrost backend
+    * (mali_pipeline.c). */
+   ext.KHR_pipeline_executable_properties = arch == 7;
    ext.KHR_shader_terminate_invocation = vk13_shader_features_for_arch(arch);
    ext.KHR_zero_initialize_workgroup_memory = vk13_shader_features_for_arch(arch);
    ext.EXT_image_robustness = vk13_shader_features_for_arch(arch);
@@ -1379,6 +1382,7 @@ get_features(struct vk_features *f, uint32_t arch)
       f->shaderSubgroupUniformControlFlow = true;
       f->maintenance5 = true;
    }
+   f->pipelineExecutableInfo = arch == 7;
    if (subgroup_size_control_for_arch(arch)) {
       f->subgroupSizeControl = true;
       f->computeFullSubgroups = true;

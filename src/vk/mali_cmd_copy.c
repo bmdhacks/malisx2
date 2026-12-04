@@ -155,7 +155,7 @@ build_meta_nir(struct mali_device *dev, enum mali_meta_shader m)
 /*
  * What vkCmdCopyQueryPoolResults says: for each query, the value if the
  * query is available or VK_QUERY_RESULT_PARTIAL_BIT is set (a 32-bit
- * result that does not fit is clamped), then the availability, as a 32 or
+ * result is the low 32 bits, as maintenance7 asks), then the availability, as a 32 or
  * 64-bit word each. Waiting for the queries is not the shader's: the
  * dispatch is ordered after the work that sets them (cmd_query_fence).
  *
@@ -202,8 +202,7 @@ MALI_PER_ARCH(build_query_copy_nir)(struct mali_device *dev, unsigned reports)
          nir_push_if(&b, wide);
          nir_store_global(&b, v, dst_addr, .write_mask = 1, .align_mul = 8);
          nir_push_else(&b, NULL);
-         nir_store_global(&b, nir_u2u32(&b, nir_umin(&b, v, nir_imm_int64(&b, UINT32_MAX))),
-                          dst_addr, .write_mask = 1, .align_mul = 4);
+         nir_store_global(&b, nir_u2u32(&b, v), dst_addr, .write_mask = 1, .align_mul = 4);
          nir_pop_if(&b, NULL);
       }
       nir_pop_if(&b, NULL);

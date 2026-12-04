@@ -1097,6 +1097,17 @@ maintenance5_for_arch(uint32_t arch)
    return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
+/* VK_KHR_maintenance7: inline commands beside vkCmdExecuteCommands in one
+ * pass come with secondary command buffers, which replay into the primary
+ * (mali_cmd_level.h); a 32-bit query result is the low 32 bits of the
+ * 64-bit one (mali_query.c, the query copy shader in mali_cmd_copy.c); the
+ * properties. Shared by every arch. */
+static bool
+maintenance7_for_arch(uint32_t arch)
+{
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+}
+
 /* VK_KHR_pipeline_executable_properties: each program's statistics
  * (mali_pipeline.c), Mesa's Bifrost backend's on v7 and kraid's on v9 and
  * later. */
@@ -1185,6 +1196,7 @@ device_extensions_for_arch(uint32_t arch)
    ext.KHR_shader_expect_assume = expect_assume_for_arch(arch);
    ext.KHR_shader_subgroup_uniform_control_flow = uniform_control_flow_for_arch(arch);
    ext.KHR_maintenance5 = maintenance5_for_arch(arch);
+   ext.KHR_maintenance7 = maintenance7_for_arch(arch);
    ext.KHR_pipeline_executable_properties = executable_properties_for_arch(arch);
    ext.EXT_pipeline_robustness = pipeline_robustness_for_arch(arch);
    /* v7: the sampler's border color goes through the texture's swizzle in
@@ -1567,6 +1579,7 @@ get_features(struct vk_features *f, uint32_t arch)
    f->shaderExpectAssume = expect_assume_for_arch(arch);
    f->shaderSubgroupUniformControlFlow = uniform_control_flow_for_arch(arch);
    f->maintenance5 = maintenance5_for_arch(arch);
+   f->maintenance7 = maintenance7_for_arch(arch);
    f->pipelineRobustness = pipeline_robustness_for_arch(arch);
    if (arch == 7) {
       f->borderColorSwizzle = true;
@@ -2340,6 +2353,27 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
          props->maxPerStageDescriptorUpdateAfterBindSampledImages +
          props->maxPerStageDescriptorUpdateAfterBindStorageImages +
          props->maxPerStageDescriptorUpdateAfterBindInputAttachments;
+   }
+
+   /* maintenance7: a pipeline layout's dynamic buffers are limited per type
+    * (MALI_MAX_DYNAMIC_*), with no limit on the two together but their sum.
+    * Not a layered implementation: no layered APIs. No fragment shading
+    * rate; depth and stencil of one image are not written and read apart
+    * in a feedback loop. */
+   if (maintenance7_for_arch(pdev->arch)) {
+      props->robustFragmentShadingRateAttachmentAccess = false;
+      props->separateDepthStencilAttachmentAccess = false;
+      props->maxDescriptorSetTotalUniformBuffersDynamic = props->maxDescriptorSetUniformBuffersDynamic;
+      props->maxDescriptorSetTotalStorageBuffersDynamic = props->maxDescriptorSetStorageBuffersDynamic;
+      props->maxDescriptorSetTotalBuffersDynamic =
+         props->maxDescriptorSetUniformBuffersDynamic + props->maxDescriptorSetStorageBuffersDynamic;
+      props->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic =
+         props->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic;
+      props->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic =
+         props->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic;
+      props->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic =
+         props->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic +
+         props->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic;
    }
 
    snprintf(props->deviceName, sizeof(props->deviceName), "%s", name);

@@ -198,13 +198,15 @@ wait_available(struct mali_device *dev, volatile uint64_t *avail)
    }
 }
 
+/* A 32-bit result is the low 32 bits of the value (maintenance7; without
+ * it Vulkan allows either that or saturation). */
 static inline void
 put_result(void *out, unsigned index, bool wide, uint64_t v)
 {
    if (wide)
       ((uint64_t *)out)[index] = v;
    else
-      ((uint32_t *)out)[index] = (uint32_t)MIN2(v, (uint64_t)UINT32_MAX);
+      ((uint32_t *)out)[index] = (uint32_t)v;
 }
 
 /*

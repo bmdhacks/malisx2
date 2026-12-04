@@ -1494,8 +1494,9 @@ MALI_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer, const VkBlitImageInf
 /*
  * One resolve pass: a render pass on dst whose frame shader (the blit
  * pass's, MALI_META_FS_RESOLVE) writes the resolved samples of src inside
- * `area` and keeps dst's own pixels outside it, on every tile. Colour
- * only so far.
+ * `area` and keeps dst's own pixels outside it, on every tile. Colour,
+ * depth and stencil each get a pass of their own: they are separate planes
+ * here, so a pass never has to keep the other aspect.
  */
 void
 MALI_PER_ARCH(cmd_resolve_pass)(struct mali_cmd_buffer *cmd, VkImageAspectFlagBits aspect,
@@ -1531,11 +1532,24 @@ MALI_PER_ARCH(cmd_resolve_pass)(struct mali_cmd_buffer *cmd, VkImageAspectFlagBi
       .store = true,
       .always_write = true,
    };
-   assert(aspect == VK_IMAGE_ASPECT_COLOR_BIT);
-   key.rt_op[0] = MALI_META_FS_RESOLVE;
-   key.rt_type[0] = fs_type(dst->format);
-   d.rt_count = 1;
-   d.rt[0] = t;
+   switch (aspect) {
+   case VK_IMAGE_ASPECT_DEPTH_BIT:
+      key.z_op = MALI_META_FS_RESOLVE;
+      key.z_mode = dst->mode;
+      d.z = t;
+      break;
+   case VK_IMAGE_ASPECT_STENCIL_BIT:
+      key.s_op = MALI_META_FS_RESOLVE;
+      key.s_mode = dst->mode;
+      d.s = t;
+      break;
+   default:
+      key.rt_op[0] = MALI_META_FS_RESOLVE;
+      key.rt_type[0] = fs_type(dst->format);
+      d.rt_count = 1;
+      d.rt[0] = t;
+      break;
+   }
 
    const struct mali_meta_fs_push push = {
       .area = {x0, y0, x1 - 1, y1 - 1},

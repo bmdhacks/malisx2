@@ -424,14 +424,18 @@ MALI_PER_ARCH(fb_pass_has_work)(const struct mali_render_state *r)
    for (unsigned i = 0; i < 2; i++)
       work |= ts[i]->image && ts[i]->store && ts[i]->load == MALI_ATT_LOAD_CLEAR;
 #if PAN_ARCH < 9
-   /* v7 also blits depth and stencil (mali_cmd_image.c), as always-written
-    * targets. */
+   /* v7 also blits depth and stencil (mali_cmd_image.c), and resolves
+    * them, as always-written targets. */
    for (unsigned i = 0; i < 2; i++)
       work |= ts[i]->image && ts[i]->store && ts[i]->always_write;
    /* A frame shader that writes memory and no target (the fragment-side
     * image -> buffer copy, MALI_META_FS_STORE) is the pass's work. */
    work |= r->desc.blit && (r->desc.blit->key->rt_op[0] == MALI_META_FS_STORE ||
                             r->desc.blit->key->rt_op[0] == MALI_META_FS_QUERY);
+#else
+   /* A blit's or resolve's frame shader writes every tile of its target,
+    * a depth or stencil one too. */
+   work |= r->desc.blit != NULL;
 #endif
    for (unsigned i = 0; i < r->desc.rt_count; i++) {
       const struct mali_fb_target *t = &r->desc.rt[i];
@@ -689,14 +693,10 @@ build_frame_shaders(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
    ckey.layered = zkey.layered = layered;
 
    const struct mali_fb_target *zt = &r->desc.z, *st = &r->desc.s;
-#if PAN_ARCH < 9
-   /* A v7 blit's frame shader writes its depth and stencil targets itself,
-    * fetching them outside the blit area, so they get no separate
-    * preload. */
+   /* A blit's or resolve's frame shader writes its depth and stencil
+    * targets itself, fetching them outside the area, so they get no
+    * separate preload. */
    const bool zs_preload = !r->desc.blit;
-#else
-   const bool zs_preload = true;
-#endif
    if (zs_preload && zt->image && zt->preload) {
       zkey.z_op = zt->load == MALI_ATT_LOAD_CLEAR ? MALI_META_FS_CLEAR_IN_AREA
                                                   : MALI_META_FS_LOAD;
@@ -1280,6 +1280,12 @@ record_resolves(struct mali_cmd_buffer *cmd, struct mali_render_desc *d,
                       VK_IMAGE_ASPECT_COLOR_BIT))
          mask |= BITFIELD_BIT(i);
    }
+   if (info->pDepthAttachment && info->pDepthAttachment->resolveMode &&
+       set_resolve(&res->z, &d->z, info->pDepthAttachment, VK_IMAGE_ASPECT_DEPTH_BIT))
+      mask |= BITFIELD_BIT(MALI_FB_RESOLVE_Z);
+   if (info->pStencilAttachment && info->pStencilAttachment->resolveMode &&
+       set_resolve(&res->s, &d->s, info->pStencilAttachment, VK_IMAGE_ASPECT_STENCIL_BIT))
+      mask |= BITFIELD_BIT(MALI_FB_RESOLVE_S);
    res->mask = mask;
 }
 
@@ -1388,6 +1394,7 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
          unsigned plane = mali_image_aspect_plane(img, VK_IMAGE_ASPECT_DEPTH_BIT);
          set_target(&d.z, view, plane, img->planes[plane].format, za);
          d.clear_depth = za->clearValue.depthStencil.depth;
+         resolve_modes |= za->resolveMode;
       }
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);
@@ -1402,6 +1409,7 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
          unsigned plane = mali_image_aspect_plane(img, VK_IMAGE_ASPECT_STENCIL_BIT);
          set_target(&d.s, view, plane, img->planes[plane].format, sa);
          d.clear_stencil = sa->clearValue.depthStencil.stencil;
+         resolve_modes |= sa->resolveMode;
       }
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);

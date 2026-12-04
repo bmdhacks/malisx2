@@ -667,9 +667,10 @@ enum mali_meta_fs_op {
                                 * (1 << ms_log2 samples) at the fragment's
                                 * position + copy_delta resolved: colour by
                                 * the average (float and normalized
-                                * formats) or sample 0 (integer); outside,
+                                * formats) or sample 0 (integer), depth and
+                                * stencil by z_mode / s_mode; outside,
                                 * texture 1 (the target itself). Render
-                                * target 0. */
+                                * target 0, depth or stencil. */
 };
 
 /* MALI_META_FS_QUERY: queries per row of the pass. */
@@ -699,6 +700,8 @@ struct mali_meta_fs_key {
     * single-sampled). With samples the shader runs per sample and fetches
     * its own sample. */
    uint8_t ms_log2;
+   /* RESOLVE of depth and of stencil: the VkResolveModeFlagBits. */
+   uint8_t z_mode, s_mode;
 };
 
 /*
@@ -775,9 +778,9 @@ struct mali_meta_fs_push {
 /* The compiled shader for a key, cached for the device's lifetime. NULL on
  * failure (the command buffer gets VK_ERROR_OUT_OF_DEVICE_MEMORY). */
 /* A resolve pass (mali_cmd_image.c): the multisampled `src` resolved into
- * `dst` (colour by its format) over `area` of dst, `layers` layers, src
- * read at dst's position + (dx, dy). aspect: colour (depth and stencil
- * are not resolved yet). */
+ * `dst` (dst->mode for depth and stencil; colour by its format) over
+ * `area` of dst, `layers` layers, src read at dst's position + (dx, dy).
+ * aspect: which of colour, depth or stencil. */
 MALI_PER_ARCH_DECL(void, cmd_resolve_pass,
                    (struct mali_cmd_buffer *cmd, VkImageAspectFlagBits aspect,
                     const struct mali_fb_resolve *src, const struct mali_fb_resolve *dst,

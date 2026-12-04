@@ -187,19 +187,24 @@ fetch_ms(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, nir_def *sam
 }
 
 /* The 1 << ms_log2 samples of a multisampled texture at (x, y, layer)
- * resolved with `mode` (VkResolveModeFlagBits): sample 0 or their
- * average. */
+ * resolved with `mode` (VkResolveModeFlagBits): sample 0, their average,
+ * minimum or maximum, as floats or (stencil, integer colour) unsigned. */
 static nir_def *
 resolve_samples(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, unsigned ms_log2,
                 VkResolveModeFlagBits mode, nir_alu_type type)
 {
+   const bool fl = type == nir_type_float32;
    nir_def *v = fetch_ms(b, tex, xy, layer, nir_imm_int(b, 0), type);
    if (mode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
       return v;
    for (unsigned i = 1; i < (1u << ms_log2); i++) {
       nir_def *s = fetch_ms(b, tex, xy, layer, nir_imm_int(b, i), type);
-      assert(mode == VK_RESOLVE_MODE_AVERAGE_BIT);
-      v = nir_fadd(b, v, s);
+      switch (mode) {
+      case VK_RESOLVE_MODE_AVERAGE_BIT: v = nir_fadd(b, v, s); break;
+      case VK_RESOLVE_MODE_MIN_BIT: v = fl ? nir_fmin(b, v, s) : nir_umin(b, v, s); break;
+      case VK_RESOLVE_MODE_MAX_BIT: v = fl ? nir_fmax(b, v, s) : nir_umax(b, v, s); break;
+      default: UNREACHABLE("resolve mode");
+      }
    }
    if (mode == VK_RESOLVE_MODE_AVERAGE_BIT)
       v = nir_fmul_imm(b, v, 1.0 / (1u << ms_log2));
@@ -416,7 +421,8 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
                    key->rt_op[i] == MALI_META_FS_STORE ||
                    key->rt_op[i] == MALI_META_FS_RESOLVE;
    need_area |= key->z_op == MALI_META_FS_CLEAR_IN_AREA ||
-                key->s_op == MALI_META_FS_CLEAR_IN_AREA;
+                key->s_op == MALI_META_FS_CLEAR_IN_AREA ||
+                key->z_op == MALI_META_FS_RESOLVE || key->s_op == MALI_META_FS_RESOLVE;
 #if PAN_ARCH < 9
    need_area |= key->z_op == MALI_META_FS_BLIT || key->s_op == MALI_META_FS_BLIT ||
                 key->z_op == MALI_META_FS_COPY;
@@ -575,10 +581,14 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       nir_pop_if(b, NULL);
       store_out(b, FRAG_RESULT_DEPTH, glsl_float_type(), nir_if_phi(b, in, out));
       tex += key->copy_src_tex ? 2 : 1;
-   } else if (key->z_op != MALI_META_FS_NONE) {
+   } else if (key->z_op == MALI_META_FS_RESOLVE) {
 #else
-   if (key->z_op != MALI_META_FS_NONE) {
+   if (key->z_op == MALI_META_FS_RESOLVE) {
 #endif
+      nir_def *v = resolve_or_keep(b, key, tex, xy, layer, inside, key->z_mode, nir_type_float32);
+      store_out(b, FRAG_RESULT_DEPTH, glsl_float_type(), nir_channel(b, v, 0));
+      tex += 2;
+   } else if (key->z_op != MALI_META_FS_NONE) {
       nir_def *clear = push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, clear_depth));
       nir_def *v = key->z_op == MALI_META_FS_CLEAR ? clear :
                    nir_channel(b, fetch_target(b, key, tex++, xy, layer, nir_type_float32), 0);
@@ -591,10 +601,14 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       store_out(b, FRAG_RESULT_STENCIL, glsl_int_type(),
                 blit_zs(b, tex, pos, xy, layer, inside, nir_type_uint32));
       tex += 2;
-   } else if (key->s_op != MALI_META_FS_NONE) {
+   } else if (key->s_op == MALI_META_FS_RESOLVE) {
 #else
-   if (key->s_op != MALI_META_FS_NONE) {
+   if (key->s_op == MALI_META_FS_RESOLVE) {
 #endif
+      nir_def *v = resolve_or_keep(b, key, tex, xy, layer, inside, key->s_mode, nir_type_uint32);
+      store_out(b, FRAG_RESULT_STENCIL, glsl_int_type(), nir_channel(b, v, 0));
+      tex += 2;
+   } else if (key->s_op != MALI_META_FS_NONE) {
       nir_def *clear = push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, clear_stencil));
       nir_def *v = key->s_op == MALI_META_FS_CLEAR ? clear :
                    nir_channel(b, fetch_target(b, key, tex++, xy, layer, nir_type_uint32), 0);

@@ -18,7 +18,10 @@
  * the blob's choices were taken instead. Multisampling (4 samples): the
  * tile buffer holds every sample, a multisampled target is written back
  * Layered (each sample a surface, the image layout's surface stride apart)
- * and loaded per sample by the frame shaders. Multiview is not used.
+ * and loaded per sample by the frame shaders. Multiview renders view i into
+ * layer i: the pass has a descriptor per layer up to the last view, and
+ * the back halves run the fragment job of a layer only when its view is in
+ * the mask (mali_cmd_render.c, mali_jm_cmd_render.c).
  */
 
 #include "mali_cmd_state.h"
@@ -1380,14 +1383,12 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
       .area = info->renderArea,
       .layer_count = info->viewMask ? util_last_bit(info->viewMask) : info->layerCount,
       .rt_count = info->colorAttachmentCount,
+      .view_mask = info->viewMask,
    };
    uint32_t w = UINT32_MAX, h = UINT32_MAX;
    bool bound = false;
    /* Some attachment has a resolve mode (record_resolves). */
    uint32_t resolve_modes = 0;
-
-   if (info->viewMask)
-      vk_logw(VK_LOG_OBJS(cmd), "malisx2: multiview rendering is not supported");
 
    assert(info->colorAttachmentCount <= MALI_MAX_RTS);
    for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {

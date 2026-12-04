@@ -238,6 +238,10 @@ struct mali_render_desc {
    struct mali_fb_target z, s;
    float clear_depth;
    uint8_t clear_stencil;
+   /* Multiview: the views the pass renders, view i into layer i
+    * (maxMultiviewViewCount is 8); 0 without multiview. Only these layers
+    * are loaded, cleared, drawn and stored. */
+   uint8_t view_mask;
    const struct mali_render_blit *blit;
 };
 

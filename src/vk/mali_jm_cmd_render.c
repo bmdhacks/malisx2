@@ -57,7 +57,8 @@
  *    rendering tests on a G57. To be confirmed on the device. A draw of a
  *    layered pass goes to layer 0's context only: no job-manager shader
  *    writes a layer, so all its primitives are in layer 0
- *    (mali_jm_cmd_draw.c, mali_jm_cmd_draw_v7.c);
+ *    (mali_jm_cmd_draw.c, mali_jm_cmd_draw_v7.c). A multiview draw is
+ *    drawn once per view, each time on its view's layer's context;
  *  - all layers' fragment jobs in one fragment chain (the blob has a chain
  *    per layer): they need no order between them;
  *  - transaction elimination (CRC) is off on the job manager until the
@@ -485,8 +486,9 @@ MALI_PER_ARCH(cmd_fb_barrier)(struct mali_cmd_buffer *cmd)
 /* ---------------------------------------------------------------------- */
 /* End                                                                     */
 
-/* One Fragment job per layer: bounding box in 16-pixel tiles (Mesa
- * pan_emit_fragment_job_payload), the layer's FBD pointer, tagged. */
+/* One Fragment job per layer (with multiview, per view): bounding box in
+ * 16-pixel tiles (Mesa pan_emit_fragment_job_payload), the layer's FBD
+ * pointer, tagged. */
 static void
 fragment_jobs(struct mali_cmd_buffer *cmd, struct mali_render_state *r, uint64_t fbds,
               uint32_t fbd_size)
@@ -507,7 +509,11 @@ fragment_jobs(struct mali_cmd_buffer *cmd, struct mali_render_state *r, uint64_t
    uint8_t tmpl[128] __attribute__((aligned(16)));
    memset(tmpl, 0, sizeof(tmpl));
    const uint32_t layers = MAX2(r->desc.layer_count, 1);
+   const uint32_t views = r->desc.view_mask;
    for (uint32_t l = 0; l < layers; l++) {
+      /* Multiview: only the views' layers (mali_fb.c). */
+      if (unlikely(views) && !(views & BITFIELD_BIT(l)))
+         continue;
       pan_section_pack(tmpl, FRAGMENT_JOB, PAYLOAD, cfg) {
          cfg.bound_min_x = r->minx >> MALI_TILE_SHIFT;
          cfg.bound_min_y = r->miny >> MALI_TILE_SHIFT;

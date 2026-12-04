@@ -683,16 +683,13 @@ float16_for_arch(uint32_t arch)
  * Valhall have 16-bit attributes and varyings. kraid loads them with the
  * f16 forms (LD_ATTR .f16, LD_VAR_BUF .f16 .src_f16) that mediump varyings
  * already take, and writes 16-bit colour outputs with BLEND .f16. Checked
- * on v7 with the CTS on the G31 and G52.
- *
- * Not on v10, v11 and v12 yet: there a vertex or tessellation stage that
- * feeds a geometry or tessellation stage goes through libpoly, whose memory
- * layout for 16-bit components (packed by the stores, one 4-byte slot per
- * component for the loads) has not been checked. */
+ * on v7 with the CTS on the G31 and G52. On v10 to v12 the inputs and
+ * outputs a geometry or tessellation pipeline keeps in memory are 32 bits
+ * there (mali_shader.c widen_io16). */
 static bool
 io16_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* 64-bit integers (shaderInt64): Mesa's Bifrost backend lowers them to

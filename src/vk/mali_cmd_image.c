@@ -1510,9 +1510,6 @@ MALI_PER_ARCH(cmd_resolve_pass)(struct mali_cmd_buffer *cmd, VkImageAspectFlagBi
    const int32_t y1 = MIN2(area->offset.y + (int32_t)area->extent.height, (int32_t)h);
    if (x1 <= x0 || y1 <= y0 || !layers)
       return;
-   /* Integer colour (resolved by sample 0) is not resolved yet. */
-   if (util_format_is_pure_integer(dst->format))
-      return;
 
    struct mali_meta_fs_key key = {
       .layered = layers > 1,

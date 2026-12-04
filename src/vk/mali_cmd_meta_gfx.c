@@ -484,8 +484,12 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
          v = nir_bcsel(b, inside, clear, fetch_target(b, key, tex++, xy, layer, type));
          break;
       case MALI_META_FS_RESOLVE:
-         /* Vulkan resolves float and normalized colour by the average. */
-         v = resolve_or_keep(b, key, tex, xy, layer, inside, VK_RESOLVE_MODE_AVERAGE_BIT, type);
+         /* Vulkan resolves float and normalized colour by the average,
+          * integer colour by sample 0. */
+         v = resolve_or_keep(b, key, tex, xy, layer, inside,
+                             type == nir_type_float32 ? VK_RESOLVE_MODE_AVERAGE_BIT
+                                                      : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+                             type);
          tex += 2;
          break;
       case MALI_META_FS_BLIT: {

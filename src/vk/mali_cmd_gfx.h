@@ -667,7 +667,7 @@ enum mali_meta_fs_op {
                                 * (1 << ms_log2 samples) at the fragment's
                                 * position + copy_delta resolved: colour by
                                 * the average (float and normalized
-                                * formats only); outside,
+                                * formats) or sample 0 (integer); outside,
                                 * texture 1 (the target itself). Render
                                 * target 0. */
 };

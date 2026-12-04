@@ -137,28 +137,62 @@ pipeline_cmd_bind(struct vk_command_buffer *cmd, struct vk_pipeline *pipeline)
 
 /* One executable per compiled program: the vertex shader (and its IDVS
  * varying shader, a separate program), the fragment shader, the compute
- * shader. */
+ * shader. On v10 and later a geometry or tessellation pipeline runs more
+ * programs (struct mali_gs_shaders, struct mali_tess_shaders): each is an
+ * executable of the stage it carries out, and the program that runs two
+ * stages at once (the vertex shader fused into the next one) lists both. */
+#define MALI_MAX_EXECUTABLES 6
+
 struct mali_executable {
    const struct mali_shader *s;
    bool vary;
+   VkShaderStageFlags stages;
+   const char *name;
 };
 
+static void
+add_executable(struct mali_executable *out, uint32_t *n, const struct mali_shader *s,
+               VkShaderStageFlags stages, const char *name)
+{
+   if (!s)
+      return;
+   out[(*n)++] = (struct mali_executable){s, false, stages, name};
+   if (s->stage == MESA_SHADER_VERTEX && s->info.vs.secondary_enable)
+      out[(*n)++] = (struct mali_executable){s, true, stages, name};
+}
+
 static uint32_t
-pipeline_executables(struct vk_pipeline *vp, struct mali_executable out[3])
+pipeline_executables(struct vk_pipeline *vp, struct mali_executable out[MALI_MAX_EXECUTABLES])
 {
    uint32_t n = 0;
    if (vp->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-      out[n++] = (struct mali_executable){mali_compute_pipeline(vp)->cs, false};
+      add_executable(out, &n, mali_compute_pipeline(vp)->cs, VK_SHADER_STAGE_COMPUTE_BIT,
+                     "Compute shader");
       return n;
    }
    const struct mali_graphics_pipeline *p = mali_graphics_pipeline(vp);
-   if (p->vs) {
-      out[n++] = (struct mali_executable){p->vs, false};
-      if (p->vs->info.vs.secondary_enable)
-         out[n++] = (struct mali_executable){p->vs, true};
-   }
-   if (p->fs)
-      out[n++] = (struct mali_executable){p->fs, false};
+#if MALI_WITH_POLY && PAN_ARCH >= 10
+   if (p->gs) {
+      const VkShaderStageFlags fused = p->gs->sw_vs ? 0 : VK_SHADER_STAGE_VERTEX_BIT;
+      add_executable(out, &n, p->gs->sw_vs, VK_SHADER_STAGE_VERTEX_BIT, "Vertex shader");
+      add_executable(out, &n, p->gs->main, VK_SHADER_STAGE_GEOMETRY_BIT | fused,
+                     "Geometry shader");
+      add_executable(out, &n, p->gs->count, VK_SHADER_STAGE_GEOMETRY_BIT | fused,
+                     "Geometry shader (counts)");
+      add_executable(out, &n, p->vs, VK_SHADER_STAGE_GEOMETRY_BIT | fused,
+                     "Geometry shader (rasterization)");
+   } else if (p->tess) {
+      const VkShaderStageFlags fused = p->tess->sw_vs ? 0 : VK_SHADER_STAGE_VERTEX_BIT;
+      add_executable(out, &n, p->tess->sw_vs, VK_SHADER_STAGE_VERTEX_BIT, "Vertex shader");
+      add_executable(out, &n, p->tess->tcs, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | fused,
+                     "Tessellation control shader");
+      add_executable(out, &n, p->vs, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                     "Tessellation evaluation shader");
+   } else
+#endif
+      add_executable(out, &n, p->vs, VK_SHADER_STAGE_VERTEX_BIT, "Vertex shader");
+   add_executable(out, &n, p->fs, VK_SHADER_STAGE_FRAGMENT_BIT, "Fragment shader");
+   assert(n <= MALI_MAX_EXECUTABLES);
    return n;
 }
 
@@ -169,25 +203,22 @@ pipeline_get_executable_properties(struct vk_device *vk_dev, struct vk_pipeline 
 {
    VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutablePropertiesKHR, out, properties,
                           executable_count);
-   struct mali_executable exe[3];
+   struct mali_executable exe[MALI_MAX_EXECUTABLES];
    const uint32_t n = pipeline_executables(vp, exe);
    for (uint32_t i = 0; i < n; i++) {
-      const mesa_shader_stage stage = exe[i].s->stage;
       vk_outarray_append_typed(VkPipelineExecutablePropertiesKHR, &out, props) {
-         props->stages = mesa_to_vk_shader_stage(stage);
+         props->stages = exe[i].stages;
          props->subgroupSize = vk_dev->physical->properties.subgroupSize;
          if (exe[i].vary) {
             VK_COPY_STR(props->name, "Vertex shader (varyings)");
             VK_COPY_STR(props->description, "IDVS varying shader of the vertex stage");
          } else {
-            const char *name = stage == MESA_SHADER_VERTEX     ? "Vertex shader"
-                               : stage == MESA_SHADER_FRAGMENT ? "Fragment shader"
-                                                               : "Compute shader";
-            VK_COPY_STR(props->name, name);
-            VK_COPY_STR(props->description, stage == MESA_SHADER_VERTEX &&
-                                               exe[i].s->info.vs.secondary_enable
-                                               ? "IDVS position shader of the vertex stage"
-                                               : name);
+            VK_COPY_STR(props->name, exe[i].name);
+            VK_COPY_STR(props->description,
+                        exe[i].s->stage == MESA_SHADER_VERTEX &&
+                              exe[i].s->info.vs.secondary_enable
+                           ? "IDVS position shader of the vertex stage"
+                           : exe[i].name);
          }
       }
    }
@@ -201,15 +232,18 @@ pipeline_get_executable_statistics(struct vk_device *vk_dev, struct vk_pipeline 
 {
    VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutableStatisticKHR, out, statistics,
                           statistic_count);
-   struct mali_executable exe[3];
+   struct mali_executable exe[MALI_MAX_EXECUTABLES];
    const uint32_t n = pipeline_executables(vp, exe);
    if (executable_index >= n)
       return vk_outarray_status(&out);
    const struct pan_stats *stats = exe[executable_index].vary
                                       ? &exe[executable_index].s->info.stats_idvs_varying
                                       : &exe[executable_index].s->info.stats;
+   /* Bifrost's from Mesa's Bifrost backend (v7), Valhall's from kraid. */
    if (stats->isa == PAN_STAT_BIFROST)
       vk_add_bifrost_stats(out, &stats->bifrost);
+   else if (stats->isa == PAN_STAT_VALHALL)
+      vk_add_valhall_stats(out, &stats->valhall);
    return vk_outarray_status(&out);
 }
 

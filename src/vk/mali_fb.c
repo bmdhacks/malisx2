@@ -15,7 +15,10 @@
  *
  * Descriptor shapes follow panvk (lib/pan_fb.c, pan_desc.c,
  * csf/panvk_vX_cmd_draw.c get_fb_descs); see mali_cmd_render.c for where
- * the blob's choices were taken instead. MSAA and multiview are not used.
+ * the blob's choices were taken instead. Multisampling (4 samples): the
+ * tile buffer holds every sample, a multisampled target is written back
+ * Layered (each sample a surface, the image layout's surface stride apart)
+ * and loaded per sample by the frame shaders. Multiview is not used.
  */
 
 #include "mali_cmd_state.h"
@@ -243,9 +246,9 @@ tile_dims(uint32_t pixels, uint32_t *w, uint32_t *h)
 #define V9_TILEBUF_COLOR 16384
 #define V9_TILEBUF_Z     8192
 
-/* pan_select_fb_tile_size for single-sampled framebuffers: the largest
- * power-of-two tile whose colour and depth fit half the tile buffer (the
- * other half lets the GPU pipeline tiles). */
+/* pan_select_fb_tile_size: the largest power-of-two tile whose colour and
+ * depth, every sample of them, fit half the tile buffer (the other half
+ * lets the GPU pipeline tiles). */
 static void
 select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
 {
@@ -272,9 +275,10 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
       if (r->desc.rt[i].image)
          rt_bytes += tib_bytes(r->desc.rt[i].format);
    }
-   rt_bytes = MAX2(rt_bytes, 1);
+   const unsigned samples_log2 = util_logbase2(r->samples);
+   rt_bytes = MAX2(rt_bytes, 1) << samples_log2;
 
-   uint32_t tile = MIN2(rt_budget >> util_logbase2_ceil(rt_bytes), z_budget >> 2);
+   uint32_t tile = MIN2(rt_budget >> util_logbase2_ceil(rt_bytes), z_budget >> (2 + samples_log2));
    if (tile < 16)
       tile *= 2;
    /* The effective tile size limit (pan_max_effective_tile_size): 32x32 on
@@ -288,7 +292,7 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
    for (unsigned i = 0; i < r->rt_count; i++) {
       r->rt_offset[i] = off;
       if (r->desc.rt[i].image)
-         off += tib_bytes(r->desc.rt[i].format) * tile;
+         off += (tib_bytes(r->desc.rt[i].format) * tile) << samples_log2;
    }
 }
 
@@ -304,6 +308,22 @@ target_is_afbc(const struct mali_fb_target *t)
    return t->image && mali_image_is_afbc(t->image);
 }
 
+/* The pass's samples: its first attachment's (Vulkan has every attachment
+ * of a pass agree). */
+static unsigned
+pass_samples(const struct mali_render_desc *desc)
+{
+   for (unsigned i = 0; i < desc->rt_count; i++) {
+      if (desc->rt[i].image)
+         return desc->rt[i].image->vk.samples;
+   }
+   if (desc->z.image)
+      return desc->z.image->vk.samples;
+   if (desc->s.image)
+      return desc->s.image->vk.samples;
+   return 1;
+}
+
 bool
 MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_desc *desc)
 {
@@ -316,6 +336,8 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
    r->rt_count = MAX2(desc->rt_count, 1);
    r->crc_rt = -1;
    cmd->passes++;
+
+   r->samples = pass_samples(desc);
 
    select_tile_size(cmd, r);
 
@@ -551,20 +573,38 @@ fbd_size(const struct mali_render_state *r, bool has_zs)
           r->rt_count * pan_size(RENDER_TARGET);
 }
 
-/* A single-sampled sample position table (pan_samples.c: positions in
- * 1/256 pixel, centred; 64 entries of 4 bytes). */
+/* The sample position table of a pass (pan_samples.c: x, y in 1/256
+ * pixel for 32 samples, then the origin; 64 entries of 4 bytes): the pixel
+ * centre for one sample, the rotated 4x grid for four, which is Vulkan's
+ * standard 4-sample pattern: (0.375, 0.125), (0.875, 0.375),
+ * (0.125, 0.625), (0.625, 0.875). */
 static uint64_t
-sample_positions(struct mali_cmd_buffer *cmd)
+sample_positions(struct mali_cmd_buffer *cmd, unsigned samples)
 {
+   static const uint16_t grid4[8] = {96, 32, 224, 96, 32, 160, 160, 224};
    struct mali_ptr p = mali_cmd_alloc(cmd, 64 * 4, 64);
    if (!p.cpu)
       return 0;
    uint16_t pos[128];
    memset(pos, 0, sizeof(pos));
-   pos[0] = pos[1] = 128;       /* sample 0 */
+   if (samples == 4) {
+      memcpy(pos, grid4, sizeof(grid4));
+   } else {
+      assert(samples == 1);
+      pos[0] = pos[1] = 128;    /* sample 0 */
+   }
    pos[64] = pos[65] = 128;     /* origin */
    memcpy(p.cpu, pos, sizeof(pos));
    return p.gpu;
+}
+
+/* How the pass's targets are written back (pan_desc.c mali_sampling_mode):
+ * every sample of a multisampled image as a surface of its own, a
+ * single-sampled one as it is. Every target of a pass has its samples. */
+static enum mali_msaa
+pass_msaa(const struct mali_render_state *r)
+{
+   return r->samples > 1 ? MALI_MSAA_LAYERED : MALI_MSAA_SINGLE;
 }
 
 /* Does the depth/stencil frame shader clear inside the render area (so every
@@ -678,6 +718,7 @@ build_frame_shaders(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
 
    if (!color && !zs && !r->desc.blit)
       return true;
+   ckey.ms_log2 = zkey.ms_log2 = util_logbase2(r->samples);
 
 #if PAN_ARCH >= 10
    /* A pass that loads colour and depth/stencil: Arm's driver on the G615 puts
@@ -781,8 +822,8 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
    struct mali_zs_crc_extension_packed desc, part;
 
    pan_pack(&desc, ZS_CRC_EXTENSION, cfg) {
-      cfg.zs.msaa = MALI_MSAA_SINGLE;
-      cfg.s.msaa = MALI_MSAA_SINGLE;
+      cfg.zs.msaa = pass_msaa(r);
+      cfg.s.msaa = pass_msaa(r);
       cfg.zs.clean_tile_write_enable = clean_tile_write(zt);
       cfg.s.clean_tile_write_enable = clean_tile_write(st);
    }
@@ -978,7 +1019,7 @@ pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out
       cfg.writeback_block_format = target_block_format(t);
       rt_formats(t->format, &cfg.writeback_format, &cfg.internal_format, &cfg.swizzle);
       cfg.srgb = util_format_is_srgb(t->format);
-      cfg.writeback_msaa = MALI_MSAA_SINGLE;
+      cfg.writeback_msaa = pass_msaa(r);
       cfg.writeback_buffer.base = base;
       cfg.writeback_buffer.row_stride = row;
       cfg.writeback_buffer.surface_stride = (uint32_t)surf;
@@ -1033,7 +1074,7 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
    const bool always_preload =
       clean || (crc && (PAN_ARCH == 10 || mali_crc_options.always_preload));
 
-   uint64_t samples = sample_positions(cmd);
+   uint64_t samples = sample_positions(cmd, r->samples);
    struct mali_ptr p = mali_cmd_alloc(cmd, (uint64_t)size * layers, 64);
    if (!p.cpu || !samples)
       return 0;
@@ -1066,8 +1107,8 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
          cfg.bound_min_y = r->miny;
          cfg.bound_max_x = r->maxx;
          cfg.bound_max_y = r->maxy;
-         cfg.sample_count = 1;
-         cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+         cfg.sample_count = r->samples;
+         cfg.sample_pattern = MALI_SAMPLE_PATTERN(r->samples);
          cfg.tie_break_rule = MALI_TIE_BREAK_RULE_MINUS_180_IN_0_OUT;
          cfg.effective_tile_size = r->tile_size;
 #if PAN_ARCH >= 9
@@ -1284,8 +1325,6 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
       VK_FROM_HANDLE(mali_image_view, view, att->imageView);
       if (!view)
          continue;
-      if (view->vk.image->samples > 1)
-         vk_logw(VK_LOG_OBJS(cmd), "malisx2: multisampled attachments are not supported");
       set_target(&d.rt[i], view, 0, vk_format_to_pipe_format(view->vk.view_format), att);
       d.clear_color[i] = att->clearValue.color;
       w = MIN2(w, view->vk.extent.width);

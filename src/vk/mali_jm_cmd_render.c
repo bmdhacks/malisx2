@@ -156,7 +156,7 @@ pack_tiler_context(struct mali_cmd_buffer *cmd, const struct mali_render_state *
    pan_pack(&tc, TILER_CONTEXT, cfg) {
       cfg.polygon_list = 0;
       cfg.hierarchy_mask = mask;
-      cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+      cfg.sample_pattern = MALI_SAMPLE_PATTERN(r->samples);
 #if PAN_ARCH >= 9
       cfg.first_provoking_vertex = r->first_provoking_vertex;
 #endif

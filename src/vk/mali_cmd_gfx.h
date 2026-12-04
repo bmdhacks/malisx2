@@ -157,6 +157,12 @@ mali_push_shadows_fini(struct mali_push_shadows *ps, const VkAllocationCallbacks
  * (levels 1, 3, 5, 7). */
 #define MALI_TILER_HIERARCHY_MASK 0xaa
 
+/* The hardware sample pattern of a pass with `samples` samples (1 or 4;
+ * pan_sample_pattern). The rotated 4x grid is Vulkan's standard 4-sample
+ * pattern. A macro: the genxml enums are per arch. */
+#define MALI_SAMPLE_PATTERN(samples)                                                   \
+   ((samples) == 4 ? MALI_SAMPLE_PATTERN_ROTATED_4X_GRID : MALI_SAMPLE_PATTERN_SINGLE_SAMPLED)
+
 enum mali_att_load {
    MALI_ATT_LOAD_DONT_CARE = 0,
    MALI_ATT_LOAD_CLEAR,
@@ -251,6 +257,9 @@ struct mali_render_state {
     * area leaves tiles partly covered. */
    uint32_t minx, miny, maxx, maxy;
    bool partial_tiles;
+   /* Samples per pixel of the pass: its attachments' (1 or 4; mali_fb.c
+    * fb_begin). */
+   uint8_t samples;
 
    /* The part of the bounding box the pass's draws can reach (their
     * scissor boxes), for the depth preload's frame-shader mode
@@ -656,6 +665,10 @@ struct mali_meta_fs_key {
    /* COPY, COPY_OUT, STORE: raw surface offsets in 64 bits, as
     * mali_meta_copy_key::wide. */
    uint8_t copy_wide;
+   /* log2 of the samples of the textures LOAD and CLEAR_IN_AREA read (0:
+    * single-sampled). With samples the shader runs per sample and fetches
+    * its own sample. */
+   uint8_t ms_log2;
 };
 
 /*

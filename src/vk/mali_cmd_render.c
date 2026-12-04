@@ -133,7 +133,7 @@ pack_tiler_context(struct mali_cmd_buffer *cmd, const struct mali_render_state *
          cfg.geometry_buffer = mali_queue_geom_buf_va(q);
       }
       cfg.hierarchy_mask = MALI_TILER_HIERARCHY_MASK;
-      cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+      cfg.sample_pattern = MALI_SAMPLE_PATTERN(r->samples);
       cfg.first_provoking_vertex = r->first_provoking_vertex;
       cfg.fb_width = r->desc.width;
       cfg.fb_height = r->desc.height;

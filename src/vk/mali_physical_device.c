@@ -667,6 +667,23 @@ int8_for_arch(uint32_t arch)          /* shaderInt8 of VK_KHR_shader_float16_int
    return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
+/* fp16 arithmetic (shaderFloat16 of VK_KHR_shader_float16_int8) and 16-bit
+ * shader inputs and outputs (storageInputOutput16): Bifrost has 16-bit ALU
+ * lanes and 16-bit varyings. Checked on v7 with the CTS on the G31 and G52. */
+static bool
+float16_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* 64-bit integers (shaderInt64): Mesa's Bifrost backend lowers them to
+ * 32-bit pairs (nir_lower_int64). Checked on v7. */
+static bool
+int64_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
 /*
  * Indirect draws with more than one command (multiDrawIndirect), a first
  * instance taken from the command (drawIndirectFirstInstance), and the
@@ -937,7 +954,7 @@ device_extensions_for_arch(uint32_t arch)
    /* 8- and 16-bit storage and int8 (see storage8_for_arch). */
    ext.KHR_8bit_storage = storage8_for_arch(arch);
    ext.KHR_16bit_storage = storage16_for_arch(arch);
-   ext.KHR_shader_float16_int8 = int8_for_arch(arch);
+   ext.KHR_shader_float16_int8 = int8_for_arch(arch) || float16_for_arch(arch);
 
    ext.KHR_buffer_device_address = bda_for_arch(arch);
    ext.KHR_uniform_buffer_standard_layout = ubo_std_layout_for_arch(arch);
@@ -1200,6 +1217,9 @@ get_features(struct vk_features *f, uint32_t arch)
       .uniformAndStorageBuffer16BitAccess = storage16_for_arch(arch),
       .storagePushConstant16 = storage16_for_arch(arch),
       .shaderInt8 = int8_for_arch(arch),
+      .shaderFloat16 = float16_for_arch(arch),
+      .shaderInt64 = int64_for_arch(arch),
+      .storageInputOutput16 = float16_for_arch(arch),
 
       /* VK_KHR_buffer_device_address and
        * VK_KHR_uniform_buffer_standard_layout (bda_for_arch and the one

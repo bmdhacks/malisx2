@@ -1076,7 +1076,7 @@ draw_parameters_for_arch(uint32_t arch)
 static bool
 index_uint8_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || csf_ext_for_arch(arch);
 }
 
 /* VK_EXT_primitive_topology_list_restart (primitiveTopologyListRestart):

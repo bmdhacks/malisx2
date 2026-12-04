@@ -1064,7 +1064,7 @@ float_controls2_for_arch(uint32_t arch)
 static bool
 variable_pointers_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* VK_KHR_shader_expect_assume: OpAssumeTrueKHR and OpExpectKHR are hints

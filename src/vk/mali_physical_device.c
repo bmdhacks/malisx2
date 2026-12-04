@@ -1125,7 +1125,7 @@ pipeline_robustness_for_arch(uint32_t arch)
 static bool
 eds3_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* VK_EXT_depth_clip_enable: the bake's

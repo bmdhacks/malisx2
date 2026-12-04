@@ -273,14 +273,14 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
        * position only. */
       t->packet_stride = t->secondary ? bd->vary_size + 16 : 16;
       w[TW_ALLOC] = t->packet_stride | (t->secondary ? bd->vary_size : 0) << 16;
-      /* Lines: the line width. Points whose shader writes the size: the
-       * field is the size array pointer, not used when the sizes come in
-       * the vertex packets; 0, as Mesa writes, not a float's bits. Other
-       * points: 1.0. */
+      /* Lines: the line width, clamped to lineWidthRange (as on v10 and
+       * later). Points whose shader writes the size: the field is the size
+       * array pointer, not used when the sizes come in the vertex packets;
+       * 0, as Mesa writes, not a float's bits. Other points: 1.0. */
       if (t->prim0 & prim_point_size_array_mask())
          w[TW_PSIZE] = 0;
       else
-         w[TW_PSIZE] = fui(lines ? dyn->rs.line.width : 1.0f);
+         w[TW_PSIZE] = fui(lines ? CLAMP(dyn->rs.line.width, 1.0f, MALI_MAX_LINE_WIDTH) : 1.0f);
       tset64(&w[TW_VAR_ENV], ENV_SHADER, t->secondary ? spd_var : 0);
    }
    if (d->dirty & MALI_GFX_DIRTY_OQ) {
@@ -491,7 +491,8 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
    uint32_t *w = t->w;
    uint32_t *const pos_env = &w[TW_POS_ENV];
 
-   const struct mali_draw_info di = {.count = 1, .instance_count = 1, .indexed = call->indexed};
+   const struct mali_draw_info di = {
+      .count = 1, .instance_count = 1, .indexed = call->indexed, .draw_id = i};
    if (!prepare_draw(cmd, &di))
       goto oom;
    const struct mali_graphics_pipeline *p = d->pipeline;
@@ -514,7 +515,8 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
 
    /* The draw's own FAU block when the vertex shader reads first_vertex or
     * base_instance (built as for a draw with both 0; the patch job writes
-    * them), and the next draw builds another. */
+    * them), and the next draw builds another. A shader that reads draw_id
+    * gets its own block from prepare_draw, as each draw's index differs. */
    if (bd->vs_first_vertex || bd->vs_base_instance) {
       struct mali_graphics_sysvals sv;
       uint64_t v;

@@ -108,6 +108,20 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
     VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |                                  \
     VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)
 
+/*
+ * Multiview: a query used inside a pass with a view mask takes one query per
+ * view, from `query` on (Vulkan, "Multiview queries"). How the result is
+ * spread over them is up to the implementation as long as they sum to it:
+ * here the first query counts every view and the others read 0, and a
+ * timestamp is written into every one of them.
+ */
+static inline uint32_t
+query_views(const struct mali_cmd_buffer *cmd)
+{
+   const struct mali_render_state *r = &cmd->gfx.render;
+   return r->active && r->desc.view_mask ? util_bitcount(r->desc.view_mask) : 1;
+}
+
 /* The stage is a 64-bit mask (VK_KHR_synchronization2): the stages that
  * only exist in it (copy, blit, index input, pre-rasterization shaders, ...)
  * pick the stream like the 32-bit ones do. */
@@ -118,6 +132,7 @@ MALI_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStage
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(mali_query_pool, pool, _pool);
    const struct mali_csf_device *csf = cmd->dev->csf;
+   const uint32_t views = query_views(cmd);
 
    const bool top = stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT ||
                     stage == VK_PIPELINE_STAGE_2_NONE;
@@ -131,13 +146,15 @@ MALI_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStage
    struct cs_index addr = mali_cs_scratch_reg64(b, 0);
    struct cs_index one = mali_cs_scratch_reg64(b, 2);
 
-   cs_move64_to(b, addr, mali_query_val_va(pool, query));
-   cs_store_state(b, addr, 0, MALI_CS_STATE_TIMESTAMP,
-                  cs_defer(top ? 0 : csf->sb.all_iters_mask, MALI_SB_DEFERRED_FLUSH));
-   cs_move64_to(b, addr, mali_query_avail_va(pool, query));
-   cs_move64_to(b, one, 1);
-   cs_sync64_set(b, false, MALI_CS_SYNC_SCOPE_SYSTEM, one, addr,
-                 cs_defer(MALI_SB_MASK(MALI_SB_DEFERRED_FLUSH), MALI_SB_DEFERRED_SYNC));
+   for (uint32_t v = 0; v < views; v++) {
+      cs_move64_to(b, addr, mali_query_val_va(pool, query + v));
+      cs_store_state(b, addr, 0, MALI_CS_STATE_TIMESTAMP,
+                     cs_defer(top ? 0 : csf->sb.all_iters_mask, MALI_SB_DEFERRED_FLUSH));
+      cs_move64_to(b, addr, mali_query_avail_va(pool, query + v));
+      cs_move64_to(b, one, 1);
+      cs_sync64_set(b, false, MALI_CS_SYNC_SCOPE_SYSTEM, one, addr,
+                    cs_defer(MALI_SB_MASK(MALI_SB_DEFERRED_FLUSH), MALI_SB_DEFERRED_SYNC));
+   }
 }
 
 /* The 1.0 form. A VkPipelineStageFlagBits value is the same bits as the
@@ -225,6 +242,12 @@ MALI_PER_ARCH(CmdBeginQuery)(VkCommandBuffer commandBuffer, VkQueryPool _pool, u
    cs_move64_to(b, addr, counter);
    cs_move64_to(b, zero, 0);
    cs_store64(b, zero, addr, 0);
+   /* Multiview: the other views' queries read 0 (query_views). */
+   const uint32_t views = query_views(cmd);
+   for (uint32_t v = 1; v < views; v++) {
+      cs_move64_to(b, addr, mali_query_val_va(pool, query + v));
+      cs_store64(b, zero, addr, 0);
+   }
    cs_flush_stores(b);
 
    d->oq_addr = counter;
@@ -247,11 +270,15 @@ MALI_PER_ARCH(CmdEndQuery)(VkCommandBuffer commandBuffer, VkQueryPool _pool, uin
 
    const uint64_t avail = mali_query_avail_va(pool, query);
    if (cmd->gfx.render.active) {
-      uint64_t *slot = util_dynarray_grow(&cmd->oq_done, uint64_t, 1);
-      if (slot)
-         *slot = avail;
-      else
+      /* Multiview: every view's query becomes available (query_views). */
+      const uint32_t views = query_views(cmd);
+      uint64_t *slot = util_dynarray_grow(&cmd->oq_done, uint64_t, views);
+      if (!slot) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      for (uint32_t v = 0; v < views; v++)
+         slot[v] = mali_query_avail_va(pool, query + v);
       return;
    }
    emit_oq_signals(cmd, &avail, 1);

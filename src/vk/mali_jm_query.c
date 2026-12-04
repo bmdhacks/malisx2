@@ -87,6 +87,20 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
    MALI_PER_ARCH(cmd_query_fence)(cmd, false);
 }
 
+/*
+ * Multiview: a query used inside a pass with a view mask takes one query per
+ * view, from `query` on (Vulkan, "Multiview queries"). How the result is
+ * spread over them is up to the implementation as long as they sum to it:
+ * here the first query counts every view and the others read 0, and a
+ * timestamp is written into every one of them.
+ */
+static inline uint32_t
+query_views(const struct mali_cmd_buffer *cmd)
+{
+   const struct mali_render_state *r = &cmd->gfx.render;
+   return r->active && r->desc.view_mask ? util_bitcount(r->desc.view_mask) : 1;
+}
+
 /* Which job chain a timestamp of pipelineStage waits for: the vtc chain
  * only when the stage is exclusively vertex/tiler/compute-side (as
  * mali_jm_queue.c's VTC_ONLY_STAGES classifies a semaphore wait's
@@ -122,11 +136,15 @@ MALI_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStage
                                                       : mali_jm_cmd_frag(cmd, false);
    if (!c)
       return;
-   if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP,
-                                mali_query_val_va(pool, query), 0, true))
-      return;
-   mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
-                           mali_query_avail_va(pool, query), 1, true);
+   const uint32_t views = query_views(cmd);
+   for (uint32_t v = 0; v < views; v++) {
+      if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP,
+                                   mali_query_val_va(pool, query + v), 0, true))
+         return;
+      if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
+                                   mali_query_avail_va(pool, query + v), 1, true))
+         return;
+   }
 }
 
 /* The 1.0 form. A VkPipelineStageFlagBits value is the same bits as the
@@ -214,6 +232,16 @@ MALI_PER_ARCH(CmdBeginQuery)(VkCommandBuffer commandBuffer, VkQueryPool _pool, u
                                    false))
          return;
    }
+   /* Multiview: the other views' queries read 0 (query_views). */
+   const uint32_t views = query_views(cmd);
+   for (uint32_t v = 1; v < views; v++) {
+      for (uint32_t k = 0; k < pool->val_count; k++) {
+         if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_ZERO,
+                                      mali_query_val_va(pool, query + v) + (uint64_t)k * 8, 0,
+                                      false))
+            return;
+      }
+   }
 
    d->oq_addr = counter;
    d->oq_precise = flags & VK_QUERY_CONTROL_PRECISE_BIT;
@@ -235,11 +263,15 @@ MALI_PER_ARCH(CmdEndQuery)(VkCommandBuffer commandBuffer, VkQueryPool _pool, uin
 
    const uint64_t avail = mali_query_avail_va(pool, query);
    if (cmd->gfx.render.active) {
-      uint64_t *slot = util_dynarray_grow(&cmd->jm.oq_done, uint64_t, 1);
-      if (slot)
-         *slot = avail;
-      else
+      /* Multiview: every view's query becomes available (query_views). */
+      const uint32_t views = query_views(cmd);
+      uint64_t *slot = util_dynarray_grow(&cmd->jm.oq_done, uint64_t, views);
+      if (!slot) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      for (uint32_t v = 0; v < views; v++)
+         slot[v] = mali_query_avail_va(pool, query + v);
       return;
    }
    struct mali_jm_chain *c = mali_jm_cmd_frag(cmd, false);

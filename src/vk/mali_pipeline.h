@@ -166,7 +166,6 @@ struct mali_gfx_bind {
    uint32_t dcd0_oq;              /* dcd0 for draws inside an occlusion query */
    uint32_t vary_size;            /* VARY_SIZE */
    uint32_t tls_size;
-   uint32_t noperspective;        /* the fragment shader's noperspective mask */
    uint32_t static_mask;          /* MALI_GFX_STATIC_* */
 
    /* Equal keys mean equal table contents for equal bound sets and vertex

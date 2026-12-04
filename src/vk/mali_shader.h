@@ -101,12 +101,10 @@ struct mali_graphics_sysvals {
    struct {
       int32_t first_vertex;
       int32_t base_instance;
-      uint32_t noperspective_varyings;
       /* v7: what the vertex shader adds to the raw vertex id to get
        * gl_VertexIndex (pan_nir_lower_vertex_id): firstVertex, or the
        * smallest index plus vertexOffset for an indexed draw, as in the
-       * Draw descriptor's offset_start. It fills padding, so the other
-       * words keep their offsets. */
+       * Draw descriptor's offset_start. */
       int32_t raw_vertex_offset;
       /* The viewport the draw is drawn into on this pass, for a pipeline
        * whose vertex shader writes gl_ViewportIndex (mali_shader.c,
@@ -599,6 +597,13 @@ struct mali_shader_compile_info {
     * distances, mali_shader.c "Clip distances"). */
    const struct pan_varying_layout *vs_varying_layout;
    uint32_t vs_clip_distances;
+   /* The stage that feeds the rasterizer (vertex shader, or a geometry or
+    * tessellation pipeline's rasterization shader): the generic varyings
+    * the fragment shader interpolates without perspective (bit n is
+    * VARYING_SLOT_VAR0 + n, pan_nir_collect_noperspective_varyings_fs).
+    * It is a constant in the compiled shader, so it is part of the cache
+    * key; 0 when there is no fragment shader. */
+   uint32_t noperspective;
    /* An internal fragment shader (mali_cmd_meta_gfx.c) whose draw forces
     * early depth/stencil and pixel kill unless it writes depth or
     * stencil: it gets no ATEST in that case, as panvk's frame shaders. */
@@ -620,11 +625,10 @@ MALI_PER_ARCH_DECL(void, shader_preprocess, (struct mali_device *dev, nir_shader
 
 /*
  * Lower, compile (kraid on v9 and v11, Mesa's Bifrost backend on v7),
- * upload. A vertex shader reads the fragment shader's noperspective mask
- * from the vs.noperspective_varyings system value, so it does not depend
- * on the fragment shader. On success *out holds one reference and its
- * cache key is key. VK_ERROR_INVALID_SHADER_NV if the compiler refuses the
- * shader (logged).
+ * upload. A vertex shader is compiled for info->noperspective, the
+ * fragment shader's noperspective mask. On success *out holds one
+ * reference and its cache key is key. VK_ERROR_INVALID_SHADER_NV if the
+ * compiler refuses the shader (logged).
  */
 MALI_PER_ARCH_DECL(VkResult, shader_compile,
                    (struct mali_device *dev, const struct mali_shader_compile_info *info,

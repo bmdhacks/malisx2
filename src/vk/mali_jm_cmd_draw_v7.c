@@ -930,8 +930,8 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
    const struct mali_gfx_baked *bk = dbk ? dbk : &p->baked;
 
    /* A new raw vertex offset rebuilds the VS FAU block when the shader
-    * reads it for gl_VertexIndex, or reads the noperspective mask, which
-    * shares its FAU word. */
+    * reads its FAU word: for gl_VertexIndex, or for the viewport pass,
+    * which shares the word. */
    if (t->raw_vertex_offset != dd->raw_vertex_offset &&
        BITSET_TEST(p->vs->fau.used_sysvals,
                    offsetof(struct mali_graphics_sysvals, vs.raw_vertex_offset) /

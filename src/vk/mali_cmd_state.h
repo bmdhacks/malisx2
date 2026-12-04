@@ -486,7 +486,6 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
 {
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
-   const struct mali_graphics_pipeline *p = d->pipeline;
 
    memset(sv, 0, sizeof(*sv));
    for (unsigned i = 0; i < 4; i++)
@@ -505,7 +504,6 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
    sv->vs.first_vertex = d->first_vertex;
    sv->vs.base_instance = d->base_instance;
    sv->draw_id = d->draw_id;
-   sv->vs.noperspective_varyings = p->bind.noperspective;
    sv->vs.viewport_pass = d->vp_pass;
    sv->vs.provoking_last =
       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;

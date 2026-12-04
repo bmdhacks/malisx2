@@ -206,9 +206,6 @@ lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       val = load_sysval(b, graphics, bit_size, draw_id);
       break;
 #endif
-   case nir_intrinsic_load_noperspective_varyings_pan:
-      val = load_sysval(b, graphics, bit_size, vs.noperspective_varyings);
-      break;
 #if PAN_ARCH < 9
    case nir_intrinsic_load_raw_vertex_offset:
       /* gl_VertexIndex = raw vertex id + this (pan_nir_lower_vertex_id). */
@@ -2322,7 +2319,8 @@ v7_vec4_load_align(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static VkResult
 compile_nir(struct mali_device *dev, nir_shader *nir,
             const struct pan_compile_inputs *compile_inputs,
-            const struct vk_graphics_pipeline_state *state, struct mali_shader *s)
+            const struct vk_graphics_pipeline_state *state, uint32_t noperspective,
+            struct mali_shader *s)
 {
    struct pan_compile_inputs inputs = *compile_inputs;
 
@@ -2338,6 +2336,14 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, v7_vec4_load_align, nir_metadata_all, NULL);
 #endif
    pan_postprocess_nir(nir, &inputs, &s->info);
+
+   /* pan_nir_lower_noperspective_vs multiplies each generic output by W
+    * where the fragment shader's mask has its bit. With the mask a
+    * constant, the multiply and select fold away for the bits that are
+    * clear (all of them for most fragment shaders). */
+   if (nir->info.stage == MESA_SHADER_VERTEX)
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_noperspective_varyings_pan,
+               noperspective);
 
    struct lower_sysvals_ctx ctx = { .state = state };
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sysvals,
@@ -2989,7 +2995,7 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       goto fail;
    }
 
-   result = compile_nir(dev, nir, &inputs, state, s);
+   result = compile_nir(dev, nir, &inputs, state, info->noperspective, s);
    if (result != VK_SUCCESS)
       goto fail;
 
@@ -3317,7 +3323,7 @@ gs_variant(struct mali_device *dev, const struct mali_shader_compile_info *info,
     * load_attr_pan has no offset source, which nir_shader_gather_info
     * expects of an input load. */
 
-   VkResult result = compile_nir(dev, nir, &inputs, info->state, s);
+   VkResult result = compile_nir(dev, nir, &inputs, info->state, info->noperspective, s);
    ralloc_free(nir);
    if (result == VK_SUCCESS)
       result = shader_upload(dev, s);

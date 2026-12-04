@@ -1065,7 +1065,7 @@ logic_op_for_arch(uint32_t arch)
 static bool
 draw_parameters_for_arch(uint32_t arch)
 {
-   return arch == 7 || csf_ext_for_arch(arch);
+   return arch == 7 || arch == 9 || csf_ext_for_arch(arch);
 }
 
 /* VK_KHR_index_type_uint8, VK_EXT_index_type_uint8 (indexTypeUint8): v7's

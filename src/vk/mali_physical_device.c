@@ -692,7 +692,7 @@ float16_for_arch(uint32_t arch)
 static bool
 io16_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9;
 }
 
 /* 64-bit integers (shaderInt64): Mesa's Bifrost backend lowers them to

@@ -140,8 +140,10 @@ MALI_PER_ARCH(format_image_features)(const struct mali_physical_device *pdev, Vk
    if (f->bind & PAN_BIND_SAMPLER_VIEW) {
       feat |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
               VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-      /* Integer and scaled formats filter nearest only. */
-      if (!integer && !util_format_is_scaled(p))
+      /* Integer and scaled formats filter nearest only; so do the 16-bit
+       * normalized RGB formats (Arm's blob: 0xc401 on the G52). */
+      if (!integer && !util_format_is_scaled(p) &&
+          p != PIPE_FORMAT_R16G16B16_UNORM && p != PIPE_FORMAT_R16G16B16_SNORM)
          feat |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
    }
 

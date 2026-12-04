@@ -936,14 +936,15 @@ image_2d_view_of_3d_for_arch(uint32_t arch)
    return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
-/* VK_EXT_4444_formats (formatA4R4G4B4, formatA4B4G4R4): Mesa's format
- * table of every arch has A4R4G4B4 and A4B4G4R4 as RGBA4 with an ARGB or
- * ABGR component order, sampled and rendered (pan_format.c), and
- * mali_format_table.c reports their features from it. */
+/* VK_EXT_4444_formats (formatA4R4G4B4, formatA4B4G4R4): Mesa's runtime
+ * reads the two formats as pipe B4G4R4A4 and R4G4B4A4, which the format
+ * table of every arch has as RGBA4 with a BGRA or RGBA component order,
+ * sampled and rendered (pan_format.c). mali_format_table.c reports their
+ * features from it on every arch already, as Vulkan 1.3 requires. */
 static bool
 formats_4444_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /*

@@ -676,7 +676,7 @@ int8_for_arch(uint32_t arch)          /* shaderInt8 of VK_KHR_shader_float16_int
 static bool
 float16_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* 16-bit shader inputs and outputs (storageInputOutput16): Bifrost and

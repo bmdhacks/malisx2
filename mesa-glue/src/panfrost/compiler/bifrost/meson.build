@@ -15,7 +15,7 @@ inc_valhall = include_directories(
 
 _bi_names = [
   'bi_helper_invocations.c', 'bi_layout.c', 'bi_liveness.c',
-  'bi_lower_divergent_indirects.c', 'bi_lower_mkvec_swz.c',
+  'bi_lower_mkvec_swz.c',
   'bi_lower_spill.c', 'bi_lower_swizzle.c', 'bi_print.c',
   'bi_print_common.c',
   'bi_opt_control_flow.c', 'bi_opt_constant_fold.c', 'bi_opt_copy_prop.c',

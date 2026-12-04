@@ -7,8 +7,11 @@
 _vv = mesa_src / 'vulkan'
 vk_api_xml = files(_vv / 'registry' / 'vk.xml')
 
-# Mesa builds without beta extensions by default.
+# Mesa builds without beta extensions by default. The generator scripts
+# take --beta as a flag; vulkan_gen_beta_arg is it or nothing, as in Mesa's
+# top-level meson.build.
 with_vulkan_beta = false
+vulkan_gen_beta_arg = with_vulkan_beta ? ['--beta'] : []
 
 _wsi_defines = []
 if not with_platform_android

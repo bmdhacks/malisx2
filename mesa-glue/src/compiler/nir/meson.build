@@ -141,7 +141,7 @@ _nir_names = [
   'nir_opt_dead_cf.c', 'nir_opt_dead_write_vars.c',
   'nir_opt_find_array_copies.c', 'nir_opt_fp_math_ctrl.c',
   'nir_opt_frag_coord_to_pixel_coord.c', 'nir_opt_fragdepth.c',
-  'nir_opt_gcm.c', 'nir_opt_generate_bfi.c', 'nir_opt_idiv_const.c',
+  'nir_opt_gcm.c', 'nir_opt_idiv_const.c',
   'nir_opt_if.c', 'nir_opt_intrinsics.c', 'nir_opt_large_constants.c',
   'nir_opt_licm.c', 'nir_opt_load_skip_helpers.c',
   'nir_opt_load_store_vectorize.c', 'nir_opt_loop.c',

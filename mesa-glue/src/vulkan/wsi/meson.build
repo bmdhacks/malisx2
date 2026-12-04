@@ -28,7 +28,7 @@ wsi_entrypoints = custom_target(
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@',
     '--prefix', 'wsi',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )

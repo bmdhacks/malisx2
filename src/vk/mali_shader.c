@@ -2885,7 +2885,7 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       s->vs.clip_distances = nir->info.clip_distance_array_size;
       lower_cull_distance_vs(nir);
 
-      pan_varying_collect_formats(&varying_layout, nir, inputs.arch);
+      pan_varying_collect_formats(&varying_layout, nir, inputs.arch, false);
       pan_build_varying_layout_compact(&varying_layout, nir, inputs.arch);
       inputs.varying_layout = &varying_layout;
       break;
@@ -2944,7 +2944,8 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
        * (lower_sysvals). */
       const bool atest = fs_needs_atest(nir, state, s->fs.input_attachment_read, info->meta);
       s->fs.no_atest = !atest;
-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, !atest, 0);
+      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, !atest, inputs.arch,
+               inputs.model, 0);
 #if PAN_ARCH < 9
       if (nir_shader_intrinsics_pass(nir, drop_unmapped_color_output,
                                      nir_metadata_control_flow, (void *)state))
@@ -3308,7 +3309,7 @@ gs_variant(struct mali_device *dev, const struct mali_shader_compile_info *info,
       gather_vs_info(nir);
       uint64_t written = nir->info.outputs_written;
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, renumber_output, nir_metadata_all, &written);
-      pan_varying_collect_formats(&varying_layout, nir, inputs.arch);
+      pan_varying_collect_formats(&varying_layout, nir, inputs.arch, false);
       pan_build_varying_layout_compact(&varying_layout, nir, inputs.arch);
       inputs.varying_layout = &varying_layout;
    }

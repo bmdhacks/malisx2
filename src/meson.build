@@ -89,7 +89,7 @@ mali_entrypoints = custom_target(
     '--device-prefix', 'mali_v7', '--device-prefix', 'mali_v9',
     '--device-prefix', 'mali_v10', '--device-prefix', 'mali_v11',
     '--device-prefix', 'mali_v12',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )

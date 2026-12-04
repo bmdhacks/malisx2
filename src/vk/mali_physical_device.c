@@ -1112,7 +1112,7 @@ executable_properties_for_arch(uint32_t arch)
 static bool
 pipeline_robustness_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* VK_EXT_extended_dynamic_state3, panvk's subset: the pipeline words are

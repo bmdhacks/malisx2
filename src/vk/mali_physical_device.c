@@ -912,7 +912,7 @@ custom_border_color_for_arch(uint32_t arch)
 static bool
 non_seamless_cube_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* VK_EXT_border_color_swizzle (borderColorSwizzle,

@@ -218,13 +218,53 @@ write_null(const struct mali_descriptor_set *set, uint32_t binding, uint32_t ele
    pan_pack(&null_desc, NULL_DESCRIPTOR, cfg);
    write_slot(set, binding, elem, sub, &null_desc);
 #else
-   /* No Null descriptor on Bifrost (panvk_v7 writes none either): the slot
-    * is zeroed. Reading through it is not robust, and v7 does not offer
-    * nullDescriptor. */
+   /* Bifrost has no Null descriptor: a null sampler (which nullDescriptor
+    * does not allow) is a zeroed slot. Null views and buffers are the
+    * device's stand-ins (write_null_v7). */
    const uint8_t null_desc[MALI_DESCRIPTOR_SIZE] = {0};
    write_slot(set, binding, elem, sub, null_desc);
 #endif
 }
+
+#if PAN_ARCH < 9
+/* v7: a null view or buffer slot gets the device's stand-in of its kind
+ * (struct mali_v7_null_descs): the null Texture for a sampled image, an
+ * input attachment or the image half of a combined image/sampler, the null
+ * image pair for a storage image or texel buffer, the null Uniform Buffer.
+ * A set without stand-ins (none was made) gets a zeroed slot. */
+static void
+write_null_v7(const struct mali_descriptor_set *set, uint32_t binding, uint32_t elem,
+              enum mali_subdesc sub, VkDescriptorType type)
+{
+   const struct mali_v7_null_descs *n = set->v7_null;
+   const struct mali_hw_desc *desc = NULL;
+   if (n) {
+      switch (type) {
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         desc = &n->tex;
+         break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         desc = &n->img;
+         break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         desc = &n->ubo;
+         break;
+      default:
+         break;
+      }
+   }
+   if (desc)
+      write_slot(set, binding, elem, sub, desc);
+   else
+      write_null(set, binding, elem, sub);
+}
+#else
+#define write_null_v7(set, binding, elem, sub, type) write_null(set, binding, elem, sub)
+#endif
 
 static enum mali_subdesc
 tex_subdesc(VkDescriptorType type)
@@ -269,7 +309,7 @@ write_image(const struct mali_descriptor_set *set, const VkDescriptorImageInfo *
    else if (view && type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && view->has_tex)
       write_slot(set, binding, elem, sub, view->tex);
    else
-      write_null(set, binding, elem, sub);
+      write_null_v7(set, binding, elem, sub, type);
 }
 
 /* Sizes are rounded up to 16 bytes (uniform) or 4 (storage), as panvk:
@@ -329,8 +369,16 @@ write_buffer(const struct mali_descriptor_set *set, const VkDescriptorBufferInfo
        * the sink. */
       pack_buffer(MALI_NULL_BUFFER_ADDR, 0, ssbo, &desc);
 #else
-      write_null(set, binding, elem, MALI_SUBDESC_NONE);
-      return;
+      /* A null storage buffer is the null dynamic one (build_dyn_ssbos):
+       * no bytes at the memory sink. Stores and atomics land in the sink;
+       * loads read it, or are out of bounds where the stage checks. A null
+       * uniform buffer is the device's zero entry. */
+      if (!ssbo) {
+         write_null_v7(set, binding, elem, MALI_SUBDESC_NONE, type);
+         return;
+      }
+      const struct mali_v7_ssbo_addr entry = mali_v7_ssbo_addr(MALI_NULL_BUFFER_ADDR, 0);
+      memcpy(&desc, &entry, sizeof(entry));
 #endif
    }
    write_slot(set, binding, elem, MALI_SUBDESC_NONE, &desc);
@@ -379,7 +427,7 @@ write_buffer_view(const struct mali_descriptor_set *set, VkBufferView _view,
    }
    write_slot(set, binding, elem, MALI_SUBDESC_NONE, &desc);
 #else
-   write_null(set, binding, elem, MALI_SUBDESC_NONE);
+   write_null_v7(set, binding, elem, MALI_SUBDESC_NONE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
 #endif
 }
 
@@ -895,6 +943,7 @@ pool_alloc_set(struct mali_device *dev, struct mali_descriptor_pool *pool,
    set->gpu = gpu;
    set->cpu = gpu ? (uint8_t *)pool->bo.cpu + (gpu - pool->bo.gpu_va) : NULL;
    set->host = gpu && pool->host ? pool->host + (gpu - pool->bo.gpu_va) : NULL;
+   set->v7_null = dev->v7_null;
 
 #if PAN_ARCH < 9
    /* A texel fetch in a v7 stage that reads this set as its tables reads
@@ -1045,3 +1094,100 @@ MALI_PER_ARCH(descriptor_set_write)(struct mali_descriptor_set *set, uint32_t wr
    for (uint32_t i = 0; i < write_count; i++)
       write_descriptors(set, &writes[i]);
 }
+
+#if PAN_ARCH < 9
+/* ---------------------------------------------------------------------- */
+/* v7 null descriptors                                                     */
+
+VkResult
+mali_v7_null_descs_init(struct mali_device *dev)
+{
+   struct mali_v7_null_descs *n =
+      vk_zalloc(&dev->vk.alloc, sizeof(*n), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!n)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   /* 64-byte alignment: the Attribute Buffer pointer drops the low 6 bits. */
+   if (mali_bo_pool_alloc(&dev->desc_pool, MALI_V7_NULL_MEM_SIZE, 64, &n->mem) !=
+       MALI_KBASE_SUCCESS) {
+      vk_free(&dev->vk.alloc, n);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   uint8_t *cpu = n->mem.cpu;
+   const uint64_t gpu = n->mem.gpu_va;
+   n->zero = gpu + MALI_V7_NULL_ZERO_OFFSET;
+   memset(cpu, 0, MALI_V7_NULL_MEM_SIZE);
+
+   static_assert(pan_size(SURFACE_WITH_STRIDE) == MALI_V7_NULL_SURFACE_SIZE, "surface size");
+   for (unsigned i = 0; i < MALI_V7_NULL_SURFACES; i++) {
+      pan_cast_and_pack(cpu + i * MALI_V7_NULL_SURFACE_SIZE, SURFACE_WITH_STRIDE, cfg) {
+         cfg.pointer = n->zero;
+         cfg.row_stride = 64;
+         cfg.surface_stride = 64;
+      }
+   }
+
+   struct mali_texture_packed tex;
+   pan_pack(&tex, TEXTURE, cfg) {
+      cfg.dimension = MALI_TEXTURE_DIMENSION_2D;
+      cfg.sample_corner_position = true;   /* MALI_V7_NULL_TEX_MARK */
+      cfg.format = GENX(pan_format_from_pipe_format)(PIPE_FORMAT_R8_UNORM)->hw;
+      cfg.width = 1;
+      cfg.height = 1;
+      cfg.swizzle = PIPE_SWIZZLE_0 | (PIPE_SWIZZLE_0 << 3) | (PIPE_SWIZZLE_0 << 6) |
+                    (PIPE_SWIZZLE_0 << 9);
+      cfg.texel_ordering = MALI_TEXTURE_LAYOUT_LINEAR;
+      cfg.levels = 1;
+      cfg.array_size = 1;
+      cfg.surfaces = gpu;
+   }
+   memcpy(&n->tex, &tex, sizeof(tex));
+   assert(n->tex.words[0] & MALI_V7_NULL_TEX_MARK);
+
+   const uint32_t img_fmt =
+      (GENX(pan_format_from_pipe_format)(PIPE_FORMAT_R32G32B32A32_UINT)->hw & ~BITFIELD_MASK(12)) |
+      MALI_RGB_COMPONENT_ORDER_0000;
+   struct {
+      struct mali_attribute_buffer_packed buf;
+      struct mali_attribute_buffer_continuation_3d_packed cont;
+   } img;
+   static_assert(sizeof(img) == MALI_DESCRIPTOR_SIZE, "one slot");
+   pan_pack(&img.buf, ATTRIBUTE_BUFFER, cfg) {
+      cfg.type = MALI_ATTRIBUTE_TYPE_3D_LINEAR;
+      cfg.pointer = gpu + MALI_V7_NULL_SINK_OFFSET;
+      /* Texel size 0 (bits 0..6), one sample, the format from bit 10, as
+       * mali_image_view.c folds a storage view's. */
+      cfg.stride = img_fmt << 10;
+      cfg.size = MALI_V7_NULL_SINK_SIZE;
+   }
+   pan_pack(&img.cont, ATTRIBUTE_BUFFER_CONTINUATION_3D, cfg) {
+      cfg.s_dimension = 1;
+      cfg.t_dimension = 1;
+      cfg.r_dimension = 1;
+      cfg.row_stride = 0;
+      cfg.slice_stride = 0;
+   }
+   memcpy(&n->img, &img, sizeof(img));
+
+   struct mali_uniform_buffer_packed ubo;
+   pan_pack(&ubo, UNIFORM_BUFFER, cfg) {
+      cfg.pointer = n->zero;
+      cfg.entries = 1;
+   }
+   memcpy(&n->ubo, &ubo, sizeof(ubo));
+
+   dev->v7_null = n;
+   return VK_SUCCESS;
+}
+
+void
+mali_v7_null_descs_finish(struct mali_device *dev)
+{
+   struct mali_v7_null_descs *n = dev->v7_null;
+   if (!n)
+      return;
+   mali_bo_pool_free(&dev->desc_pool, &n->mem);
+   vk_free(&dev->vk.alloc, n);
+   dev->v7_null = NULL;
+}
+#endif

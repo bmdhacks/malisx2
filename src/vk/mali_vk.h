@@ -164,6 +164,7 @@ struct mali_jm_queue;
 struct mali_jm_device;
 struct mali_measure;
 struct mali_shader;
+struct mali_v7_null_descs;
 
 /*
  * Measurement (timing.c, shared by both frontends): has submission seq
@@ -463,6 +464,9 @@ struct mali_device {
    /* Same object as csf or jm above, untyped: lets frontend-neutral code
     * hold a device pointer without the frontend's type. */
    void *fe;
+   /* v7: what a null descriptor is (mali_descriptor_set.h), made by the
+    * job-manager device init. NULL on other arches. */
+   struct mali_v7_null_descs *v7_null;
 
    /* Timing and command-stream capture (src/measurement/); NULL unless
     * MALISX2_MEASURE or debug.malisx2.measure turns them on. */

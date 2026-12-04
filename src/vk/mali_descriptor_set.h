@@ -39,6 +39,7 @@
 #include "kbase/kbase.h"
 
 #include "mali_arch.h"
+#include "mali_bo_pool.h"
 #include "mali_descriptor_set_layout.h"
 
 struct mali_device;
@@ -76,6 +77,9 @@ struct mali_descriptor_set {
     * mali_desc_set_slots). gpu and cpu are 0/NULL for a layout without
     * slots (dynamic buffers only, or empty). */
    uint32_t desc_count;
+   /* v7: what null descriptors are written as (mali_device::v7_null);
+    * NULL on other arches. */
+   const struct mali_v7_null_descs *v7_null;
    /* Elements of the layout's variable-count binding in this set, 0 if it
     * has none. */
    uint32_t variable_count;
@@ -154,6 +158,58 @@ mali_descriptor_set_size(const struct mali_descriptor_set *set)
 /* Where a dynamic buffer bound to nothing points: an address the GPU's
  * memory sink absorbs (panvk). */
 #define MALI_NULL_BUFFER_ADDR (0x8ull << 60)
+
+/*
+ * v7: what a null descriptor (VK_EXT_robustness2 nullDescriptor) is. Bifrost
+ * has no Null descriptor, so each kind gets a real descriptor whose reads
+ * give zero and whose writes go nowhere that is read, built once per
+ * device (mali_jm_queue.c device_init) in GPU memory laid out as below:
+ *
+ *  - tex: a 1x1 R8 linear 2D Texture with swizzle 0000, so every read and
+ *    every sample is (0,0,0,0) whatever the texel holds, and
+ *    MALI_V7_NULL_TEX_MARK set for the queries. Its surfaces (eight, one
+ *    for each layer, face or sample index a shader can name) point at the
+ *    zero bytes;
+ *  - img: a storage image or texel buffer view, as the image table takes
+ *    it (mali_jm_desc_v7.c set_to_table_img_copy, image branch): a 3D
+ *    Linear Attribute Buffer at the sink bytes with texel size, row and
+ *    slice stride 0, so every coordinate addresses the same 16 bytes, and
+ *    an RGBA32UI format with component order 0000 folded into the stride
+ *    word. A texel size of 0 is what the image queries test; the texel
+ *    buffer size query (size / stride word) gives 0 because the stride
+ *    word, holding the format, is larger than the size;
+ *  - ubo: a Uniform Buffer descriptor of one 16-byte entry of zero bytes:
+ *    the hardware reads anything past it as zero.
+ *
+ * A null storage buffer needs no memory: its slot is MALI_NULL_BUFFER_ADDR
+ * with size 0 (as a null dynamic storage buffer already is). A null vertex
+ * buffer's attributes get a constant-zero format in the draw
+ * (mali_jm_cmd_draw_v7.c emit_attributes).
+ */
+#define MALI_V7_NULL_SURFACES 8
+#define MALI_V7_NULL_SURFACE_SIZE 16   /* Surface With Stride */
+#define MALI_V7_NULL_ZERO_OFFSET (MALI_V7_NULL_SURFACES * MALI_V7_NULL_SURFACE_SIZE)
+#define MALI_V7_NULL_ZERO_SIZE 256
+#define MALI_V7_NULL_SINK_OFFSET (MALI_V7_NULL_ZERO_OFFSET + MALI_V7_NULL_ZERO_SIZE)
+#define MALI_V7_NULL_SINK_SIZE 256
+#define MALI_V7_NULL_MEM_SIZE (MALI_V7_NULL_SINK_OFFSET + MALI_V7_NULL_SINK_SIZE)
+
+struct mali_v7_null_descs {
+   struct mali_hw_desc tex;
+   struct mali_hw_desc img;
+   struct mali_hw_desc ubo;
+   /* The GPU address of the zero bytes, which nothing writes. */
+   uint64_t zero;
+   /* The memory: surfaces, zero bytes, sink bytes (from the device's
+    * pipeline descriptor pool). */
+   struct mali_bo_ref mem;
+};
+
+/* v7: makes and frees mali_device::v7_null (mali_descriptor_set.c), on a
+ * device with nullDescriptor enabled; without it no null descriptor is
+ * written and v7_null stays NULL. */
+VkResult mali_v7_null_descs_init(struct mali_device *dev);
+void mali_v7_null_descs_finish(struct mali_device *dev);
 
 /*
  * v7: a storage buffer's set slot, and an entry of a stage's dynamic

@@ -116,6 +116,7 @@
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
 
+#include "mali_descriptor_set.h"
 #include "mali_measure.h"
 
 /* One JOB_SUBMIT's worth of atoms being built. jc of a soft fence atom
@@ -1371,6 +1372,16 @@ MALI_PER_ARCH(device_init)(struct mali_device *dev)
    mali_jm_heap_init(jd);
 #if PAN_ARCH < 9
    list_inithead(&jd->idraw_arenas);
+   /* What null descriptors are written as, for a device that may write
+    * them. */
+   VkResult result =
+      dev->vk.enabled_features.nullDescriptor ? mali_v7_null_descs_init(dev) : VK_SUCCESS;
+   if (result != VK_SUCCESS) {
+      mali_jm_heap_finish(jd);
+      vk_free(&dev->vk.alloc, b);
+      vk_free(&dev->vk.alloc, jd);
+      return result;
+   }
 #endif
 
    dev->jm = jd;
@@ -1396,6 +1407,7 @@ MALI_PER_ARCH(device_finish)(struct mali_device *dev)
 #if PAN_ARCH < 9
    mali_v7_desc_finish(dev);
    mali_v7_idraw_arenas_finish(dev);
+   mali_v7_null_descs_finish(dev);
 #endif
 
    dev->vk.check_status = NULL;

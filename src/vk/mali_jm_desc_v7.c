@@ -106,10 +106,11 @@ table_entry_size(unsigned t)
 
 /* The dynamic uniform buffers' entries, offsets applied
  * (panvk_cmd_fill_dyn_ubos), packed into dst. One bound to nothing (or to
- * the null buffer, whose sink address does not fit the descriptor) reads
- * as one zero entry. */
+ * the null buffer, whose sink address does not fit the descriptor) is the
+ * device's zero entry (mali_v7_null_descs), which reads as zero. */
 static void
-pack_dyn_ubos(const struct mali_shader *s, const struct mali_desc_state *desc, void *dst)
+pack_dyn_ubos(const struct mali_device *dev, const struct mali_shader *s,
+              const struct mali_desc_state *desc, void *dst)
 {
    const uint32_t dyn_ubo_count = s->v7.dyn_ubo_count;
    const uint32_t *dyn_ubo_map = s->desc.dyn_bufs.map;
@@ -119,8 +120,10 @@ pack_dyn_ubos(const struct mali_shader *s, const struct mali_desc_state *desc, v
    assert(dyn_ubo_count <= ARRAY_SIZE(dyn));
    for (uint32_t i = 0; i < dyn_ubo_count; i++) {
       uint64_t addr = 0, range = 0;
-      if (!dyn_buf(desc, dyn_ubo_map[i], &addr, &range) || (addr >> 56))
-         addr = range = 0;
+      if (!dyn_buf(desc, dyn_ubo_map[i], &addr, &range) || (addr >> 56)) {
+         addr = dev->v7_null ? dev->v7_null->zero : 0;
+         range = 0;
+      }
       pan_pack(&dyn[i], UNIFORM_BUFFER, cfg) {
          cfg.pointer = addr;
          cfg.entries = mali_v7_ubo_entries(range);
@@ -202,7 +205,7 @@ mali_v7_desc_refresh(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
          mali_cmd_alloc(cmd, (uint64_t)dyn_ubo_count * pan_size(UNIFORM_BUFFER), 64);
       if (!p.cpu)
          return false;
-      pack_dyn_ubos(s, desc, p.cpu);
+      pack_dyn_ubos(cmd->dev, s, desc, p.cpu);
       ubo = p.gpu;
    }
    uint64_t dyn_ssbos = t->dyn_ssbos;
@@ -269,7 +272,7 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
 
       /* The dynamic uniform buffers behind the regular ones. */
       if (t == MALI_V7_DESC_TABLE_UBO && dyn_ubo_count)
-         pack_dyn_ubos(s, desc, (uint8_t *)p.cpu + (uint64_t)regular * entry);
+         pack_dyn_ubos(cmd->dev, s, desc, (uint8_t *)p.cpu + (uint64_t)regular * entry);
 
       if (t == MALI_V7_DESC_TABLE_IMG) {
          memset((uint8_t *)p.cpu + (uint64_t)count * entry, 0, tail);

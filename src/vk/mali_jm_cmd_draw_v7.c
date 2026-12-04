@@ -779,6 +779,18 @@ emit_attributes(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline
       const struct vk_vertex_binding_state *b = &vi->bindings[a->binding];
       const bool per_instance = b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
       const uint64_t addr = d->vb[a->binding].addr;
+      if (!addr) {
+         /* A null vertex buffer (nullDescriptor): the attribute reads as
+          * constant zero, with W 1 for a format without alpha, as an
+          * attribute past the end of its buffer reads, and nothing is
+          * fetched. */
+         const bool has_w = util_format_get_nr_components(vk_format_to_pipe_format(a->format)) == 4;
+         pan_pack(&adescs[i], ATTRIBUTE, cfg) {
+            cfg.format = (MALI_CONSTANT << 12) |
+                         (has_w ? MALI_RGB_COMPONENT_ORDER_0000 : MALI_RGB_COMPONENT_ORDER_0001);
+         }
+         continue;
+      }
       /* The attribute unit adds the draw's Offset start to the element of
        * a divided buffer as it does to a per-vertex one (Mesa's gallium
        * driver, pan_cmdstream.c), so a per-instance attribute read through

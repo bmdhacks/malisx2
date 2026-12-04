@@ -570,6 +570,7 @@ push_begin(struct mali_cmd_buffer *cmd, struct mali_desc_state *st, unsigned sha
       set->gpu = 0;
    }
    set->layout = layout;
+   set->v7_null = cmd->dev->v7_null;
    set->desc_count = layout->desc_count;   /* push layouts have no variable count */
    set->variable_count = 0;
    st->sets[idx] = set;

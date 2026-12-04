@@ -1087,7 +1087,7 @@ index_uint8_for_arch(uint32_t arch)
 static bool
 list_restart_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || csf_ext_for_arch(arch);
 }
 
 /* Wide lines: the line width is the draw's Primitive Size, an fp32 on

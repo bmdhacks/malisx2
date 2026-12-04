@@ -795,7 +795,7 @@ float_controls_for_arch(uint32_t arch)
 static bool
 valhall_float_controls_for_arch(uint32_t arch)
 {
-   return arch == 10 || arch == 11 || arch == 12;
+   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /*

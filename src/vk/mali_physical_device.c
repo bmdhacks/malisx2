@@ -908,11 +908,16 @@ subgroup_size_control_for_arch(uint32_t arch)
  *  - The Vulkan memory model at device scope: the SPIR-V parser gives every
  *    barrier and atomic its scope and semantics, which kraid takes; no
  *    availability and visibility chains.
+ *
+ * On v7, through Mesa's Bifrost compiler, the same lowerings apply;
+ * storage image accesses are bounds-checked in the shader when image
+ * robustness is on (lower_nir, nir_lower_robust_access: the hardware alone
+ * lost the device). Checked with the CTS on the G31 and G52.
  */
 static bool
 vk13_shader_features_for_arch(uint32_t arch)
 {
-   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /*

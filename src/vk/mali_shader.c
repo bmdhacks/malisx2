@@ -1284,6 +1284,25 @@ clamp_private_array_idx(nir_builder *b, nir_instr *instr, UNUSED void *data)
    return true;
 }
 
+#if PAN_ARCH < 9
+/* robustImageAccess on v7: the storage image accesses nir_lower_robust_access
+ * bounds-checks (in deref form, before the descriptor lowering). */
+static bool
+is_robust_image_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      /* Buffer images go through the texel buffer's own size. */
+      return nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF;
+   default:
+      return false;
+   }
+}
+#endif
+
 static bool
 layout_check_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -1346,6 +1365,12 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
    NIR_PASS(_, nir, nir_opt_access, &access_options);
 
 #if PAN_ARCH < 9
+   if (rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT) {
+      /* robustImageAccess: out-of-bounds storage image accesses are
+       * checked in the shader (the hardware alone lost the device). */
+      NIR_PASS(_, nir, nir_lower_robust_access, is_robust_image_intr, NULL);
+   }
+
    /* Bifrost reads a multisampled storage image as a 3D one, samples
     * folded into Z. Before the descriptor lowering, which lowers the
     * sample count query this adds (panvk_lower_nir). */

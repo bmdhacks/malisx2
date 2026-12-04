@@ -1657,11 +1657,10 @@ get_features(struct vk_features *f, uint32_t arch)
    f->primitiveTopologyListRestart = list_restart_for_arch(arch);
 }
 
-/* The sample counts we report. Rendering is single-sampled (mali_fb.c) and
- * vkCmdResolveImage does nothing, so only 1 is offered. That is below the
- * minimum Vulkan requires (1|4 for the framebuffer and sampledImage limits).
- * Back to 1|4 when multisampled rendering and resolve exist. */
-#define MALI_SUPPORTED_SAMPLE_COUNTS VK_SAMPLE_COUNT_1_BIT
+/* The sample counts we report: 1 and 4 (mali_fb.c renders 4 samples with
+ * the rotated 4x grid; resolves are passes of their own, mali_cmd_image.c).
+ * 8 and 16 have no sample pattern or resolve here. */
+#define MALI_SUPPORTED_SAMPLE_COUNTS (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
 
 /* Sample counts for a format of the given bytes per pixel: 1 and 4
  * samples when bytes x 512 fits the tile buffer, 8 at bytes x 1024, 16 at
@@ -2038,9 +2037,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .uniformTexelBufferOffsetAlignmentBytes = 64,
       .uniformTexelBufferOffsetSingleTexelAlignment = false,
 
-      /* Vulkan 1.2: integer colour attachments take the one sample count
-       * there is (MALI_SUPPORTED_SAMPLE_COUNTS). */
-      .framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      /* Vulkan 1.2: integer colour attachments take the same counts as the
+       * others (their resolve is sample 0). */
+      .framebufferIntegerColorSampleCounts = samples,
 
       /* VK_KHR_driver_properties */
       .driverID = VK_DRIVER_ID_ARM_PROPRIETARY,
@@ -2048,13 +2047,15 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
 
       /* VK_KHR_depth_stencil_resolve (advertised with
        * VK_KHR_dynamic_rendering, which depends on it below Vulkan 1.2).
-       * Vulkan requires SAMPLE_ZERO in both sets; the arithmetic modes are
-       * not implemented, since rendering is single-sampled
-       * (MALI_SUPPORTED_SAMPLE_COUNTS). */
-      .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-      .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-      .independentResolveNone = false,
-      .independentResolve = false,
+       * Depth and stencil are separate planes, each resolved by a pass of
+       * its own (mali_cmd_image.c), so their modes are independent. */
+      .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
+                                    VK_RESOLVE_MODE_AVERAGE_BIT | VK_RESOLVE_MODE_MIN_BIT |
+                                    VK_RESOLVE_MODE_MAX_BIT,
+      .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT |
+                                      VK_RESOLVE_MODE_MAX_BIT,
+      .independentResolveNone = true,
+      .independentResolve = true,
 
       /* VK_KHR_shader_float_controls (float_controls_for_arch) */
       .denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
@@ -2076,9 +2077,8 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
 
       /* VK_KHR_dynamic_rendering_local_read (get_features): depth and
-       * stencil are tile reads like colour; rendering is single-sampled
-       * (MALI_SUPPORTED_SAMPLE_COUNTS), so there is no multisampled
-       * attachment to read. */
+       * stencil are tile reads like colour; reads of a multisampled
+       * attachment are not implemented. */
       .dynamicRenderingLocalReadDepthStencilAttachments = true,
       .dynamicRenderingLocalReadMultisampledAttachments = false,
    };

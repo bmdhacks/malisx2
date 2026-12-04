@@ -667,17 +667,40 @@ int8_for_arch(uint32_t arch)          /* shaderInt8 of VK_KHR_shader_float16_int
    return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
-/* fp16 arithmetic (shaderFloat16 of VK_KHR_shader_float16_int8) and 16-bit
- * shader inputs and outputs (storageInputOutput16): Bifrost has 16-bit ALU
- * lanes and 16-bit varyings. Checked on v7 with the CTS on the G31 and G52. */
+/* fp16 arithmetic (shaderFloat16 of VK_KHR_shader_float16_int8). Bifrost
+ * and Valhall have 16-bit ALU lanes; kraid emits the v2f16 forms (FMA.v2f16,
+ * FADD.v2f16) for 16-bit NIR ALU, as it already does for mediump, with the
+ * same encoder on v9 as on v10 and later. panvk's "v10 and later" is its
+ * Valhall arches: it builds no v9 back half. Checked on v7 with the CTS on
+ * the G31 and G52. */
 static bool
 float16_for_arch(uint32_t arch)
 {
    return arch == 7;
 }
 
+/* 16-bit shader inputs and outputs (storageInputOutput16): Bifrost and
+ * Valhall have 16-bit attributes and varyings. kraid loads them with the
+ * f16 forms (LD_ATTR .f16, LD_VAR_BUF .f16 .src_f16) that mediump varyings
+ * already take, and writes 16-bit colour outputs with BLEND .f16. Checked
+ * on v7 with the CTS on the G31 and G52.
+ *
+ * Not on v10, v11 and v12 yet: there a vertex or tessellation stage that
+ * feeds a geometry or tessellation stage goes through libpoly, whose memory
+ * layout for 16-bit components (packed by the stores, one 4-byte slot per
+ * component for the loads) has not been checked. */
+static bool
+io16_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
 /* 64-bit integers (shaderInt64): Mesa's Bifrost backend lowers them to
- * 32-bit pairs (nir_lower_int64). Checked on v7. */
+ * 32-bit pairs (nir_lower_int64). kraid (v9 and later) has 64-bit add,
+ * subtract, compare, logic ops, shifts and the 32x32 to 64 multiply
+ * (IADD.u64, ISUB.u64, LSHIFT.i64, IMUL.u64 and the others), and the same
+ * nir_lower_int64 call lowers the rest, per its lower_int64_options.
+ * Checked on v7. */
 static bool
 int64_for_arch(uint32_t arch)
 {
@@ -686,7 +709,10 @@ int64_for_arch(uint32_t arch)
 
 /* 64-bit buffer and shared atomics: exchange and compare-exchange are
  * Bifrost's AXCHG.i64 and ACMPXCHG.i64; the arithmetic ones are
- * compare-exchange loops (Mesa's bifrost_nir.c, v6 to v8). Checked on v7. */
+ * compare-exchange loops (Mesa's bifrost_nir.c, v6 to v8). Checked on v7.
+ * Valhall has every one as an instruction (ATOM.i64 with the operation,
+ * ATOM1 for increments, AXCHG.i64, ACMPXCHG.i64), which kraid emits;
+ * shared memory is global memory there (pan_nir_lower_mem_to_global). */
 static bool
 atomic_int64_for_arch(uint32_t arch)
 {
@@ -759,13 +785,32 @@ float_controls_for_arch(uint32_t arch)
 }
 
 /*
- * Scalar block layout and variable pointers on v7: storage buffers are
- * 64-bit global addresses there (ssbo_addr_format), so any offset and any
- * pointer into a storage buffer is a plain address. Checked with the CTS
- * on the G31 and G52.
+ * VK_KHR_shader_float_controls on v9 and later: the shader descriptor's
+ * flush-to-zero mode (ftz_mode in mali_shader.c, the same code for the
+ * job-manager v9 and the command-stream arches) and kraid's
+ * per-instruction round-toward-zero follow the shader's execution modes.
+ * One flush-to-zero mode covers FP16 and FP32 together, so the
+ * independence is NONE (panvk's values for these arches).
  */
 static bool
-v7_buffer_layout_for_arch(uint32_t arch)
+valhall_float_controls_for_arch(uint32_t arch)
+{
+   return arch == 10 || arch == 11 || arch == 12;
+}
+
+/*
+ * Scalar block layout (VK_EXT_scalar_block_layout): vectors at offsets that
+ * are only a multiple of their component size. On v7 storage buffers are
+ * 64-bit global addresses (ssbo_addr_format), so any offset is a plain
+ * address; checked with the CTS on the G31 and G52. On v9 and later
+ * buffers are read through their descriptors (LD_PKA), and
+ * mem_access_size_align_cb in Mesa's postprocess keeps a vector access
+ * whole however it is aligned, as Valhall loads and stores take any
+ * alignment (a vec3 at offset 4 is one LD_PKA.i96); push constants are
+ * read in 32-bit words.
+ */
+static bool
+scalar_layout_for_arch(uint32_t arch)
 {
    return arch == 7;
 }
@@ -974,6 +1019,125 @@ mirror_clamp_for_arch(uint32_t arch)
    return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
+/*
+ * Every subgroup operation, on every arch. The shared Bifrost/Valhall
+ * postprocess (bifrost_postprocess_nir) lowers them all to ballot and
+ * read_invocation (nir_lower_subgroups, then bi_lower_subgroups for votes
+ * and the subgroup ids): reductions, scans, shuffles, quads, rotates and
+ * clusters become read_invocation loops or shuffles. Mesa's Bifrost
+ * backend emits those on v7; kraid emits WMASK for ballot and CLPER for
+ * read_invocation on v9 and later. 8- and 16-bit values are widened to
+ * 32 bits around both (bi_lower_bit_size), and 64-bit ones split by
+ * nir_lower_int64, so the extended types take the same path. The lane of
+ * CLPER is a register, so a dynamic broadcast lane works. Checked with the
+ * CTS on v7 (G31, G52).
+ */
+static bool
+subgroup_ops_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* Logic ops run in the blend shader (mali_blend.c): v7 and the
+ * command-stream arches. Not v9 yet. */
+static bool
+logic_op_for_arch(uint32_t arch)
+{
+   return arch == 7 || csf_ext_for_arch(arch);
+}
+
+/* VK_KHR_shader_float_controls2: the SPIR-V parser turns each
+ * FPFastMathMode into the NIR instruction's float controls, which the NIR
+ * optimisations honour before kraid or the Bifrost backend sees the code.
+ * Checked with the CTS on the G31 and G52. */
+static bool
+float_controls2_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* Variable pointers. On v7 a pointer into a storage buffer is a plain
+ * 64-bit global address (ssbo_addr_format); checked with the CTS on the G31
+ * and G52. On v9 and later the buffer address formats are panvk's, which
+ * offers them, and v9 shares them and the descriptor lowering with v10 and
+ * later (mali_shader.c, mali_nir_lower_descriptors.c). */
+static bool
+variable_pointers_for_arch(uint32_t arch)
+{
+   return arch == 7 || arch == 10 || arch == 11 || arch == 12;
+}
+
+/* VK_KHR_shader_expect_assume: OpAssumeTrueKHR and OpExpectKHR are hints
+ * Mesa's SPIR-V parser takes, before either backend. Checked with the CTS
+ * on the G31 and G52. */
+static bool
+expect_assume_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_KHR_shader_subgroup_uniform_control_flow: the execution mode is a hint
+ * Mesa's SPIR-V parser takes; the subgroup operations it covers are those
+ * of subgroup_ops_for_arch. Checked with the CTS on the G31 and G52. */
+static bool
+uniform_control_flow_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_KHR_maintenance5: the runtime's (flags2, the shader module in the
+ * stage, vkGetRenderingAreaGranularity, entry points of what is not
+ * enabled) plus vkGetDeviceImageSubresourceLayout (mali_image.c), the
+ * copies' VK_REMAINING_ARRAY_LAYERS (mali_cmd_image.c) and
+ * vkCmdBindIndexBuffer2's size (mali_cmd_state.c), all shared by every
+ * arch. Checked with the CTS on the G31 and G52. */
+static bool
+maintenance5_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_KHR_pipeline_executable_properties: each program's statistics
+ * (mali_pipeline.c), Mesa's Bifrost backend's on v7 and kraid's on v9 and
+ * later. */
+static bool
+executable_properties_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_EXT_pipeline_robustness: each pipeline stage compiles from its own
+ * robustness state, which is part of its hash (mali_pipeline.c
+ * stage_init), on every arch. The defaults are in get_properties. */
+static bool
+pipeline_robustness_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_EXT_extended_dynamic_state3, panvk's subset: the pipeline words are
+ * rebaked from the dynamic state when a pipeline leaves any state dynamic
+ * (mali_gfx_update_dirty, which the v7, v9 and command-stream draws all
+ * call; mali_pipeline_state.c reads depth clamp, sample mask, alpha to
+ * coverage and line mode from it on every arch), blend descriptors and
+ * shaders included (mali_gfx_cur_baked). The logic op enable only where
+ * there are logic ops (logic_op_for_arch). */
+static bool
+eds3_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_EXT_depth_clip_enable: the bake's
+ * vk_rasterization_state_depth_clip_enable (v9 and later: the Depth/stencil
+ * descriptor's depth cull and the primitive's low and high depth cull),
+ * from the pipeline or, when it is dynamic, from the command buffer. */
+static bool
+depth_clip_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
 static struct vk_device_extension_table
 device_extensions_for_arch(uint32_t arch)
 {
@@ -1003,49 +1167,34 @@ device_extensions_for_arch(uint32_t arch)
    ext.KHR_sampler_ycbcr_conversion = arm_wsi_layer_loaded();
 #endif
 
-   /* Float controls: v7 as float_controls_for_arch says; on the
-    * command-stream frontend the SPD's flush-to-zero mode and kraid's
-    * rounding modes follow the shader's execution modes (panvk v9+). */
+   /* Float controls: v7 as float_controls_for_arch says, v9 and later as
+    * valhall_float_controls_for_arch says. */
    ext.KHR_shader_float_controls =
-      float_controls_for_arch(arch) || csf_ext_for_arch(arch);
-   ext.KHR_shader_float_controls2 = float_controls_for_arch(arch);
-   ext.EXT_scalar_block_layout = v7_buffer_layout_for_arch(arch);
+      float_controls_for_arch(arch) || valhall_float_controls_for_arch(arch);
+   ext.KHR_shader_float_controls2 = float_controls2_for_arch(arch);
+   ext.EXT_scalar_block_layout = scalar_layout_for_arch(arch);
    /* gl_Layer from the vertex shader is the tiler's layer index
     * (mali_pipeline_state.c), gl_ViewportIndex a pass per viewport
     * (multiViewport). */
    ext.EXT_shader_viewport_index_layer = csf_ext_for_arch(arch);
    ext.EXT_inline_uniform_block = iub_for_arch(arch);
    ext.EXT_subgroup_size_control = subgroup_size_control_for_arch(arch);
-   /* v7: every subgroup operation Mesa's Bifrost compiler lowers to ballot
-    * and read_invocation (bifrost_nir.c), as panvk offers. */
-   ext.EXT_shader_subgroup_ballot = arch == 7;
-   ext.EXT_shader_subgroup_vote = arch == 7;
-   ext.KHR_shader_subgroup_rotate = arch == 7;
-   /* v7: OpAssumeTrueKHR/OpExpectKHR and the uniform-control-flow
-    * execution mode are hints Mesa's SPIR-V parser takes; maintenance5
-    * is the runtime's plus vkGetDeviceImageSubresourceLayout
-    * (mali_image.c). Checked with the CTS on the G31 and G52. */
-   ext.KHR_shader_expect_assume = arch == 7;
-   ext.KHR_shader_subgroup_uniform_control_flow = arch == 7;
-   ext.KHR_maintenance5 = arch == 7;
-   /* v7: each program's statistics from Mesa's Bifrost backend
-    * (mali_pipeline.c). */
-   ext.KHR_pipeline_executable_properties = arch == 7;
-   /* v7: each pipeline already compiles from its own robustness state
-    * (mali_pipeline.c); the sampler's border color goes through the
-    * texture's swizzle in hardware; a 2D view of a 3D image picks one Z
-    * slice; A4R4G4B4 and A4B4G4R4 are in the v7 format table. */
-   ext.EXT_pipeline_robustness = arch == 7;
+   ext.EXT_shader_subgroup_ballot = subgroup_ops_for_arch(arch);
+   ext.EXT_shader_subgroup_vote = subgroup_ops_for_arch(arch);
+   ext.KHR_shader_subgroup_rotate = subgroup_ops_for_arch(arch);
+   ext.KHR_shader_expect_assume = expect_assume_for_arch(arch);
+   ext.KHR_shader_subgroup_uniform_control_flow = uniform_control_flow_for_arch(arch);
+   ext.KHR_maintenance5 = maintenance5_for_arch(arch);
+   ext.KHR_pipeline_executable_properties = executable_properties_for_arch(arch);
+   ext.EXT_pipeline_robustness = pipeline_robustness_for_arch(arch);
+   /* v7: the sampler's border color goes through the texture's swizzle in
+    * hardware; a 2D view of a 3D image picks one Z slice; A4R4G4B4 and
+    * A4B4G4R4 are in the v7 format table. */
    ext.EXT_border_color_swizzle = arch == 7;
    ext.EXT_image_2d_view_of_3d = arch == 7;
    ext.EXT_4444_formats = arch == 7;
-   /* v7: the pipeline words are rebaked from the dynamic state when a
-    * pipeline leaves any state dynamic (mali_pipeline_state.c reads rs,
-    * ms, cb and ds from it), blend descriptors and shaders included
-    * (mali_gfx_cur_baked). panvk's subset; depth clip enable is the
-    * bake's vk_rasterization_state_depth_clip_enable. */
-   ext.EXT_extended_dynamic_state3 = arch == 7;
-   ext.EXT_depth_clip_enable = arch == 7;
+   ext.EXT_extended_dynamic_state3 = eds3_for_arch(arch);
+   ext.EXT_depth_clip_enable = depth_clip_for_arch(arch);
    /* v7: CPU copies through the image memory's mapping (mali_host_copy.c). */
    ext.EXT_host_image_copy = arch == 7;
    ext.KHR_shader_terminate_invocation = vk13_shader_features_for_arch(arch);
@@ -1212,7 +1361,7 @@ get_features(struct vk_features *f, uint32_t arch)
       .dualSrcBlend = dual_src_blend_for_arch(arch),
       /* Logic ops run in the blend shader (mali_blend.c): v7, and the
        * command-stream frontend (nir_color_logicop, as on panvk). */
-      .logicOp = arch == 7 || csf_ext_for_arch(arch),
+      .logicOp = logic_op_for_arch(arch),
       .multiDrawIndirect = draw_indirect_for_arch(arch),
       .drawIndirectFirstInstance = draw_indirect_for_arch(arch),
       /* Vulkan 1.2's name for VK_KHR_draw_indirect_count. */
@@ -1281,7 +1430,7 @@ get_features(struct vk_features *f, uint32_t arch)
       .shaderInt64 = int64_for_arch(arch),
       .shaderBufferInt64Atomics = atomic_int64_for_arch(arch),
       .shaderSharedInt64Atomics = atomic_int64_for_arch(arch),
-      .storageInputOutput16 = float16_for_arch(arch),
+      .storageInputOutput16 = io16_for_arch(arch),
 
       /* VK_KHR_buffer_device_address and
        * VK_KHR_uniform_buffer_standard_layout (bda_for_arch and the one
@@ -1297,13 +1446,12 @@ get_features(struct vk_features *f, uint32_t arch)
       /* Vulkan 1.1, on the command-stream frontend. BaseVertex and
        * BaseInstance are system values on every arch (mali_shader.c); the
        * draw ID is the register RUN_IDVS names, which an indirect draw's
-       * loop counts (mali_cmd_draw_indirect.c). Variable pointers: the
-       * buffer address formats are panvk's, which offers them. */
+       * loop counts (mali_cmd_draw_indirect.c). */
       .shaderDrawParameters = csf_ext_for_arch(arch),
-      .variablePointers = csf_ext_for_arch(arch) || v7_buffer_layout_for_arch(arch),
-      .variablePointersStorageBuffer = csf_ext_for_arch(arch) || v7_buffer_layout_for_arch(arch),
-      .scalarBlockLayout = v7_buffer_layout_for_arch(arch),
-      .shaderFloatControls2 = float_controls_for_arch(arch),
+      .variablePointers = variable_pointers_for_arch(arch),
+      .variablePointersStorageBuffer = variable_pointers_for_arch(arch),
+      .scalarBlockLayout = scalar_layout_for_arch(arch),
+      .shaderFloatControls2 = float_controls2_for_arch(arch),
 
       /* VK_EXT_rasterization_order_attachment_access, every arch: the
        * draw descriptor's Flags 0 word (mali_pipeline_state.c) carries
@@ -1392,10 +1540,9 @@ get_features(struct vk_features *f, uint32_t arch)
        * pass objects are the runtime's, which take imageless framebuffers
        * (the views come at vkCmdBeginRenderPass2). Image layouts are not
        * tracked beyond UNDEFINED and PREINITIALIZED, so depth and stencil
-       * may each have their own. The subgroup operations reported are the
-       * basic ones (elect and barriers), which take no operand of an
-       * extended type and have no broadcast, so the last two hold for
-       * every subgroup operation a shader can use.
+       * may each have their own. Subgroup operations on 8-, 16- and
+       * 64-bit values and broadcasts from a dynamic lane take the same
+       * lowering as 32-bit ones (subgroup_ops_for_arch).
        */
       .imagelessFramebuffer = true,
       .separateDepthStencilLayouts = true,
@@ -1408,32 +1555,36 @@ get_features(struct vk_features *f, uint32_t arch)
       f->inlineUniformBlock = true;
       f->descriptorBindingInlineUniformBlockUpdateAfterBind = true;
    }
-   if (arch == 7) {
+   if (subgroup_ops_for_arch(arch)) {
       /* Rotate lowers to shuffle (bifrost_nir.c). */
       f->shaderSubgroupRotate = true;
       f->shaderSubgroupRotateClustered = true;
-      f->shaderExpectAssume = true;
-      f->shaderSubgroupUniformControlFlow = true;
-      f->maintenance5 = true;
-      f->pipelineRobustness = true;
+   }
+   f->shaderExpectAssume = expect_assume_for_arch(arch);
+   f->shaderSubgroupUniformControlFlow = uniform_control_flow_for_arch(arch);
+   f->maintenance5 = maintenance5_for_arch(arch);
+   f->pipelineRobustness = pipeline_robustness_for_arch(arch);
+   if (arch == 7) {
       f->borderColorSwizzle = true;
       f->borderColorSwizzleFromImage = true;
       f->image2DViewOf3D = true;
       f->sampler2DViewOf3D = true;
       f->formatA4R4G4B4 = true;
       f->formatA4B4G4R4 = true;
-      f->depthClipEnable = true;
+   }
+   f->depthClipEnable = depth_clip_for_arch(arch);
+   f->extendedDynamicState3DepthClipEnable = eds3_for_arch(arch) && depth_clip_for_arch(arch);
+   if (eds3_for_arch(arch)) {
       f->extendedDynamicState3DepthClampEnable = true;
       f->extendedDynamicState3SampleMask = true;
       f->extendedDynamicState3AlphaToCoverageEnable = true;
-      f->extendedDynamicState3LogicOpEnable = true;
+      f->extendedDynamicState3LogicOpEnable = logic_op_for_arch(arch);
       f->extendedDynamicState3ColorBlendEnable = true;
       f->extendedDynamicState3ColorBlendEquation = true;
       f->extendedDynamicState3ColorWriteMask = true;
-      f->extendedDynamicState3DepthClipEnable = true;
       f->extendedDynamicState3LineRasterizationMode = true;
    }
-   f->pipelineExecutableInfo = arch == 7;
+   f->pipelineExecutableInfo = executable_properties_for_arch(arch);
    f->hostImageCopy = arch == 7;
    if (subgroup_size_control_for_arch(arch)) {
       f->subgroupSizeControl = true;
@@ -1806,18 +1957,22 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .maxFragmentDualSrcAttachments = dual_src_blend_for_arch(pdev->arch) ? 1 : 0,
       .maxFragmentCombinedOutputResources = 8 + (1u << 12) + (1u << 8),
 
-      /* Vulkan 1.1 */
+      /* Vulkan 1.1. v9 to v12: Valhall's 16-lane warps; v7 replaces the
+       * size below. Every operation where subgroup_ops_for_arch says so,
+       * the basic ones (a 1.1 device's minimum) elsewhere. Not in the
+       * vertex stage on any arch: the hardware may run vertex invocations
+       * for indices that are never drawn (panvk's reasoning). */
       .subgroupSize = 16,
-      /*
-       * v9 to v12: only what a 1.1 device must have, until we have checked
-       * which subgroup operations kraid handles. v7 replaces the size and
-       * the operations below with what Mesa's Bifrost backend lowers.
-       * Not in the vertex stage on any arch: the hardware may run vertex
-       * invocations for indices that are never drawn (panvk's reasoning).
-       */
       .subgroupSupportedStages = VK_SHADER_STAGE_FRAGMENT_BIT |
                                  VK_SHADER_STAGE_COMPUTE_BIT,
-      .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT,
+      .subgroupSupportedOperations =
+         subgroup_ops_for_arch(pdev->arch)
+            ? VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+                 VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+                 VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+                 VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
+                 VK_SUBGROUP_FEATURE_ROTATE_BIT | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT
+            : VK_SUBGROUP_FEATURE_BASIC_BIT,
       .subgroupQuadOperationsInAllStages = false,
       .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES,
       .maxMultiviewViewCount = 8,
@@ -1908,9 +2063,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->robustUniformBufferAccessSizeAlignment = 16;
    }
 
-   /* maintenance5 (v7), panvk's values apart from the two left false:
-    * neither is tested on v7. */
-   if (pdev->arch == 7) {
+   /* maintenance5: panvk's values apart from depthStencilSwizzleOneSupport,
+    * left false because it is not checked on any arch. */
+   if (maintenance5_for_arch(pdev->arch)) {
       props->earlyFragmentMultisampleCoverageAfterSampleCounting = true;
       props->earlyFragmentSampleMaskTestBeforeSampleCounting = true;
       props->depthStencilSwizzleOneSupport = false;
@@ -1919,17 +2074,26 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->nonStrictWideLinesUseParallelogram = false;
    }
 
-   /* VK_EXT_pipeline_robustness (v7): what a pipeline gets without
-    * robustness. Storage buffers and images are checked only when asked
-    * for; uniform buffers and vertex inputs always are (the hardware's
-    * UBO and attribute buffer bounds). */
-   if (pdev->arch == 7) {
-      props->defaultRobustnessStorageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+   /* VK_EXT_pipeline_robustness: what a pipeline gets without robustness.
+    * Uniform buffers and vertex inputs are always checked (the hardware's
+    * buffer descriptor sizes and attribute buffer bounds). Storage buffers
+    * are checked only when asked for: on v7 the address is a plain global
+    * one, and on v9 and later stores and atomics are bounds-checked in the
+    * shader only for a robust stage (lower_nir, nir_lower_robust_access).
+    * Images: on v7 storage image accesses are checked in the shader only
+    * when asked for; on v9 and later LD_TEX and LEA_TEX check every
+    * coordinate against the texture descriptor, the robustImageAccess
+    * those arches report. */
+   if (pipeline_robustness_for_arch(pdev->arch)) {
+      props->defaultRobustnessStorageBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
       props->defaultRobustnessUniformBuffers =
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
       props->defaultRobustnessVertexInputs =
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
-      props->defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
+      props->defaultRobustnessImages =
+         pdev->arch == 7 ? VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT
+                         : VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT;
    }
 
    /* VK_EXT_host_image_copy (v7): layouts are not tracked, so every one;
@@ -2067,7 +2231,8 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
 
       props->lineWidthRange[1] = MALI_MAX_LINE_WIDTH;
       props->lineWidthGranularity = 1.0f / 128.0f;
-
+   }
+   if (valhall_float_controls_for_arch(p->arch_major)) {
       /* VK_KHR_shader_float_controls: panvk's values for v9 and later.
        * One flush-to-zero mode per shader covers FP16 and FP32 together
        * (ftz_mode, mali_shader.c); no FP64. */
@@ -2107,12 +2272,6 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
        * and G51 at 7.0), as the compiler lowers subgroups for this GPU
        * (bifrost_subgroup_size). */
       props->subgroupSize = bifrost_subgroup_size(7, pdev->model);
-      props->subgroupSupportedOperations =
-         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
-         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
-         VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
-         VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
-         VK_SUBGROUP_FEATURE_ROTATE_BIT | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
 
       /* VK_MALISX2_descriptor_indexing (get_descriptor_indexing_features):
        * the limits start as the ordinary ones; per-stage ones are raised

@@ -1053,7 +1053,7 @@ logic_op_for_arch(uint32_t arch)
 static bool
 float_controls2_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* Variable pointers. On v7 a pointer into a storage buffer is a plain

@@ -1460,6 +1460,8 @@ fs_type(enum pipe_format f)
  * needed. The back half's cmd_run_fullscreen draws it: RUN_FULLSCREEN on
  * v11, one Fullscreen job per layer on v9. v7 has no Fullscreen job:
  * mali_v7_cmd_meta_quads draws the rectangle as one Tiler job per layer.
+ * In a multiview pass a rectangle's layers are the pass's views (Vulkan:
+ * its base layer is 0 and its count 1), so it is drawn once per view.
  */
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
@@ -1518,6 +1520,11 @@ MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attac
       return;
    }
    for (uint32_t i = 0; i < rectCount; i++) {
+      if (unlikely(r->desc.view_mask)) {
+         u_foreach_bit(view, r->desc.view_mask)
+            mali_v7_cmd_meta_quads(cmd, &tmpl, &pRects[i].rect, view, 1, true);
+         continue;
+      }
       mali_v7_cmd_meta_quads(cmd, &tmpl, &pRects[i].rect, pRects[i].baseArrayLayer,
                              pRects[i].layerCount, true);
    }
@@ -1530,6 +1537,11 @@ MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attac
    }
 
    for (uint32_t i = 0; i < rectCount; i++) {
+      if (unlikely(r->desc.view_mask)) {
+         u_foreach_bit(view, r->desc.view_mask)
+            MALI_PER_ARCH(cmd_run_fullscreen)(cmd, dcd.gpu, &pRects[i].rect, view, 1);
+         continue;
+      }
       MALI_PER_ARCH(cmd_run_fullscreen)(cmd, dcd.gpu, &pRects[i].rect, pRects[i].baseArrayLayer,
                                         pRects[i].layerCount);
    }

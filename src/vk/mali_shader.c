@@ -3053,6 +3053,61 @@ fail:
  * rasterization shader reads.
  */
 
+/*
+ * 16-bit inputs and outputs that pass through memory (a vertex shader's
+ * outputs before a geometry or tessellation stage, a control shader's
+ * inputs and outputs, a geometry or evaluation shader's inputs), widened
+ * to 32 bits before libpoly lowers them. libpoly gives each component a
+ * 4-byte slot but stores and loads a 16-bit vector packed from its first
+ * component's slot, so a store and a load that split the components
+ * differently would not meet. The bits go through unchanged: u2u32 on the
+ * store, a 32-bit load and u2u16 on the load. The fused paths take the
+ * widened shaders too (they read and write 32-bit slots only).
+ */
+struct widen_io16 {
+   bool inputs, outputs;
+};
+
+static bool
+widen_io16_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct widen_io16 *w = data;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+      if (!w->outputs || nir_src_bit_size(intr->src[0]) != 16)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[0], nir_u2u32(b, intr->src[0].ssa));
+      nir_intrinsic_set_src_type(intr, nir_type_uint32);
+      return true;
+   case nir_intrinsic_load_output:
+   case nir_intrinsic_load_per_vertex_output:
+      if (!w->outputs || intr->def.bit_size != 16)
+         return false;
+      break;
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_per_vertex_input:
+      if (!w->inputs || intr->def.bit_size != 16)
+         return false;
+      break;
+   default:
+      return false;
+   }
+   intr->def.bit_size = 32;
+   nir_intrinsic_set_dest_type(intr, nir_type_uint32);
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def_rewrite_uses_after(&intr->def, nir_u2u16(b, &intr->def));
+   return true;
+}
+
+static void
+widen_io16(nir_shader *nir, bool inputs, bool outputs)
+{
+   struct widen_io16 w = {.inputs = inputs, .outputs = outputs};
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_io16_instr, nir_metadata_control_flow, &w);
+}
+
 /* Wraps the shader's body in "if (global invocation id.x < limit)": the
  * grid of a compute job is whole workgroups. */
 static void
@@ -3767,6 +3822,7 @@ MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
       var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
    nir_assign_io_var_locations(vs, nir_var_shader_out);
    lower_nir_io(vs, false);
+   widen_io16(vs, false, true);
    NIR_PASS(_, vs, nir_opt_constant_folding);
    nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
    out->vs_outputs = vs->info.outputs_written;
@@ -3790,6 +3846,7 @@ MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
    nir_assign_io_var_locations(gs, nir_var_shader_in);
    nir_assign_io_var_locations(gs, nir_var_shader_out);
    lower_nir_io(gs, false);
+   widen_io16(gs, true, false);
    NIR_PASS(_, gs, nir_opt_constant_folding);
    nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
 
@@ -3877,6 +3934,7 @@ sw_vs_lower(struct mali_device *dev, const struct mali_shader_compile_info *info
       var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
    nir_assign_io_var_locations(vs, nir_var_shader_out);
    lower_nir_io(vs, false);
+   widen_io16(vs, false, true);
    NIR_PASS(_, vs, nir_opt_constant_folding);
    nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
    *outputs = vs->info.outputs_written;
@@ -3907,6 +3965,8 @@ tess_stage_lower(struct mali_device *dev, const struct mali_shader_compile_info 
    nir_assign_io_var_locations(nir, nir_var_shader_in);
    nir_assign_io_var_locations(nir, nir_var_shader_out);
    lower_nir_io(nir, false);
+   /* An evaluation shader's outputs are the draw's varyings. */
+   widen_io16(nir, true, nir->info.stage == MESA_SHADER_TESS_CTRL);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    return VK_SUCCESS;

@@ -1403,6 +1403,10 @@ get_features(struct vk_features *f, uint32_t arch)
       .textureCompressionASTC_LDR = true,
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
+      /* A secondary command buffer's commands are replayed into the
+       * primary (mali_cmd_level.h), so its draws count towards the
+       * primary's active occlusion query. */
+      .inheritedQueries = true,
       .pipelineStatisticsQuery = false,
       .vertexPipelineStoresAndAtomics = false,
       .fragmentStoresAndAtomics = true,

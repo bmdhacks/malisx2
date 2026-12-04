@@ -105,6 +105,25 @@ mali_waist_stubs = custom_target(
   depend_files : vk_entrypoints_gen_depend_files,
 )
 
+# The vkCmd* entry points of the device table: per command and per layer
+# above (each arch, mali_, Mesa's vk_common_), a thunk that sends a
+# secondary command buffer's call to its vk_cmd_queue and a primary's
+# straight to the layer's function (vk/gen_cmd_level.py, mali_device.c).
+mali_cmd_level = custom_target(
+  'mali_cmd_level',
+  input : [files('vk/gen_cmd_level.py'), vk_api_xml],
+  output : 'mali_cmd_level.c',
+  command : [
+    prog_python, '@INPUT0@', '--xml', '@INPUT1@',
+    '--vk-util', mesa_src / 'vulkan' / 'util', '--out-c', '@OUTPUT@',
+    '--prefix', 'mali_v7', '--prefix', 'mali_v9', '--prefix', 'mali_v10',
+    '--prefix', 'mali_v11', '--prefix', 'mali_v12', '--prefix', 'mali',
+    '--prefix', 'vk_common', '--stub-prefix', 'mali_waist',
+    vulkan_gen_beta_arg,
+  ],
+  depend_files : [vk_cmd_queue_gen_depend_files, vk_cmd_queue_gen],
+)
+
 mali_version_h = vcs_tag(
   input : files('vk/mali_version.h.in'),
   output : 'mali_version.h',
@@ -192,7 +211,7 @@ malisx2_vk = static_library(
   files('measurement/config.c', 'measurement/cpuprof.c'),
   # The tessellator on the CPU, for constant tessellation levels.
   with_poly ? files('vk/mali_tess_cpu.c') : [],
-  mali_entrypoints, mali_waist_stubs, mali_version_h, mali_shader_cache_id_h,
+  mali_entrypoints, mali_waist_stubs, mali_cmd_level, mali_version_h, mali_shader_cache_id_h,
   include_directories : [inc_include, inc_src, inc_malisx2, include_directories('vk'),
                          include_directories('measurement')],
   c_args : _vk_c_args,

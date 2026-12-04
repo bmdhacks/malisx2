@@ -21,9 +21,11 @@
 #include "util/log.h"
 
 #include "vk_alloc.h"
+#include "vk_common_entrypoints.h"
 #include "vk_util.h"
 
 #include "mali_cmd_gfx.h"
+#include "mali_cmd_level.h"
 #include "mali_queue.h"
 #include "mali_measure.h"
 #include "mali_waist.h"
@@ -397,7 +399,10 @@ device_get_timestamp(struct vk_device *vk_dev, uint64_t *timestamp)
              VK_ERROR_DEVICE_LOST;
 }
 
-/* Mesa's lookup, and malisx2's own commands by name (mali_vk.h). */
+/* Mesa's lookup, and malisx2's own commands by name (mali_vk.h). Ours are
+ * not in the dispatch table and have no level thunk: on a secondary command
+ * buffer they set hints in that command buffer, which nothing reads, and
+ * the draws replayed into the primary go without them. */
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 mali_GetDeviceProcAddr(VkDevice _device, const char *pName)
 {
@@ -459,11 +464,20 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
    /* The swapchain and present side of the shared WSI (VK_KHR_display). */
    vk_device_dispatch_table_from_entrypoints(&dispatch, &wsi_device_entrypoints, false);
 #endif
-   /* Secondary command buffers are not implemented. Mesa's common
-    * vkCmdExecuteCommands replays a vk_cmd_queue through
-    * command_dispatch_table, and this driver sets up neither, so the stub
-    * has to be in place before vk_device_init adds the common layer. */
-   dispatch.CmdExecuteCommands = mali_waist_CmdExecuteCommands;
+   /* Secondary command buffers. dev->cmd_dispatch is the table above with
+    * Mesa's common layer and the waist stubs under it, as vk_device_init
+    * builds dev->vk.dispatch_table: the functions a primary command buffer
+    * runs, and what vk_common_CmdExecuteCommands replays a secondary's
+    * vk_cmd_queue into. The device table takes, for each vkCmd* command,
+    * the thunk that records the call into the queue for a secondary and
+    * calls the cmd_dispatch function directly for a primary
+    * (mali_cmd_level.h). */
+   dev->cmd_dispatch = dispatch;
+   vk_device_dispatch_table_from_entrypoints(&dev->cmd_dispatch, &vk_common_device_entrypoints,
+                                             false);
+   vk_device_dispatch_table_from_entrypoints(&dev->cmd_dispatch, &mali_waist_device_entrypoints,
+                                             false);
+   mali_cmd_level_dispatch(&dispatch, &dev->cmd_dispatch);
 
    /* On v7 VK_MALISX2_descriptor_indexing is VK_EXT_descriptor_indexing to
     * Mesa's runtime, which supports only the latter where the former is
@@ -502,6 +516,7 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    vk_device_dispatch_table_from_entrypoints(&dev->vk.dispatch_table,
                                              &mali_waist_device_entrypoints, false);
+   dev->vk.command_dispatch_table = &dev->cmd_dispatch;
    mali_cpuprof_install(&dev->vk.dispatch_table);
 
    /* The queue requests are checked before the kernel is touched. One

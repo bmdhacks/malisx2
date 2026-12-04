@@ -485,6 +485,12 @@ struct mali_device {
    /* VkEvent words (mali_event.h), host-visible; set up by
     * mali_event_pool_init. */
    struct mali_bo_pool event_pool;
+
+   /* vk.command_dispatch_table: the driver's vkCmd* functions, which a
+    * primary command buffer's calls reach through the level thunks of
+    * vk.dispatch_table and vkCmdExecuteCommands replays a secondary's
+    * vk_cmd_queue into (mali_device.c, mali_cmd_level.h). */
+   struct vk_device_dispatch_table cmd_dispatch;
 };
 
 VK_DEFINE_HANDLE_CASTS(mali_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)

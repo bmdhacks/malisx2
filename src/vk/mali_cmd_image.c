@@ -858,6 +858,22 @@ MALI_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer, const VkCopyImageInf
          const uint32_t h = DIV_ROUND_UP(r->extent.height, s.block_h);
          const unsigned splane = aspect_plane(src, aspect);
          const unsigned dplane = aspect_plane(dst, daspect);
+         if (unlikely(src->vk.samples > 1)) {
+            /* Multisampled images (never AFBC; both have the same samples):
+             * every sample is a surface of the level, the layout's surface
+             * stride apart, copied as the compute copy copies a layer. */
+            const uint64_t sstride =
+               src->planes[splane].layout.slices[r->srcSubresource.mipLevel].surface_stride;
+            const uint64_t dstride =
+               dst->planes[dplane].layout.slices[r->dstSubresource.mipLevel].surface_stride;
+            for (unsigned smp = 0; smp < src->vk.samples; smp++) {
+               struct copy_surface ss = s, ds = d;
+               ss.base += smp * sstride;
+               ds.base += smp * dstride;
+               dispatch_copy(cmd, &ss, sx, sy, &ds, dx, dy, w, h, layers);
+            }
+            continue;
+         }
 #if PAN_ARCH < 9
          /* An image copy between identical formats is an unscaled blit:
           * on the fragment side when the compute copy would wait for

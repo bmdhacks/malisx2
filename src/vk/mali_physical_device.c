@@ -704,7 +704,7 @@ io16_for_arch(uint32_t arch)
 static bool
 int64_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* 64-bit buffer and shared atomics: exchange and compare-exchange are

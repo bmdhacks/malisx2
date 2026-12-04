@@ -1006,6 +1006,13 @@ device_extensions_for_arch(uint32_t arch)
    ext.EXT_shader_subgroup_ballot = arch == 7;
    ext.EXT_shader_subgroup_vote = arch == 7;
    ext.KHR_shader_subgroup_rotate = arch == 7;
+   /* v7: OpAssumeTrueKHR/OpExpectKHR and the uniform-control-flow
+    * execution mode are hints Mesa's SPIR-V parser takes; maintenance5
+    * is the runtime's plus vkGetDeviceImageSubresourceLayout
+    * (mali_image.c). Checked with the CTS on the G31 and G52. */
+   ext.KHR_shader_expect_assume = arch == 7;
+   ext.KHR_shader_subgroup_uniform_control_flow = arch == 7;
+   ext.KHR_maintenance5 = arch == 7;
    ext.KHR_shader_terminate_invocation = vk13_shader_features_for_arch(arch);
    ext.KHR_zero_initialize_workgroup_memory = vk13_shader_features_for_arch(arch);
    ext.EXT_image_robustness = vk13_shader_features_for_arch(arch);
@@ -1368,6 +1375,9 @@ get_features(struct vk_features *f, uint32_t arch)
       /* Rotate lowers to shuffle (bifrost_nir.c). */
       f->shaderSubgroupRotate = true;
       f->shaderSubgroupRotateClustered = true;
+      f->shaderExpectAssume = true;
+      f->shaderSubgroupUniformControlFlow = true;
+      f->maintenance5 = true;
    }
    if (subgroup_size_control_for_arch(arch)) {
       f->subgroupSizeControl = true;
@@ -1839,6 +1849,17 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    if (null_descriptor_for_arch(pdev->arch)) {
       props->robustStorageBufferAccessSizeAlignment = 4;
       props->robustUniformBufferAccessSizeAlignment = 16;
+   }
+
+   /* maintenance5 (v7), panvk's values apart from the two left false:
+    * neither is tested on v7. */
+   if (pdev->arch == 7) {
+      props->earlyFragmentMultisampleCoverageAfterSampleCounting = true;
+      props->earlyFragmentSampleMaskTestBeforeSampleCounting = true;
+      props->depthStencilSwizzleOneSupport = false;
+      props->polygonModePointSize = false;
+      props->nonStrictSinglePixelWideLinesUseParallelogram = false;
+      props->nonStrictWideLinesUseParallelogram = false;
    }
 
    /* VK_EXT_subgroup_size_control (subgroup_size_control_for_arch). */

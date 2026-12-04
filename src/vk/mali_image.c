@@ -608,6 +608,22 @@ mali_GetImageSubresourceLayout2(VkDevice _device, VkImage _image,
    };
 }
 
+/* maintenance5: the layout of an image not created yet, from a
+ * temporary one. */
+VKAPI_ATTR void VKAPI_CALL
+mali_GetDeviceImageSubresourceLayout(VkDevice _device,
+                                     const VkDeviceImageSubresourceInfo *pInfo,
+                                     VkSubresourceLayout2 *pLayout)
+{
+   VkImage image;
+   if (mali_CreateImage(_device, pInfo->pCreateInfo, NULL, &image) != VK_SUCCESS) {
+      pLayout->subresourceLayout = (VkSubresourceLayout){0};
+      return;
+   }
+   mali_GetImageSubresourceLayout2(_device, image, pInfo->pSubresource, pLayout);
+   mali_DestroyImage(_device, image, NULL);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
                      const VkAllocationCallbacks *pAllocator, VkImageView *pView)

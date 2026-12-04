@@ -768,13 +768,18 @@ enum mali_meta_copy_kind {
     * packs it into the block's bits, because v7 cannot read an AFBC plane
     * in the uint format of its block size. */
    MALI_META_COPY_TEX,
+   /* TEX into a linear destination (dst_tile_shift 0), four blocks of a
+    * row per invocation: blocks 4x to 4x + 3. width in the push is still
+    * in blocks; a row whose width is not a multiple of 4 ends in an
+    * invocation that stores fewer. */
+   MALI_META_COPY_TEX_X4,
    MALI_META_COPY_KIND_COUNT,
 };
 
 struct mali_meta_copy_key {
    uint8_t kind;        /* enum mali_meta_copy_kind */
-   uint8_t elem_log2;   /* log2 of the block size in bytes; v7 TEX: unused */
-   uint8_t fmt;         /* v7 TEX: enum mali_meta_copy_fmt; else RAW */
+   uint8_t elem_log2;   /* log2 of the block size in bytes; v7 TEX, TEX_X4: unused */
+   uint8_t fmt;         /* v7 TEX, TEX_X4: enum mali_meta_copy_fmt; else RAW */
    /* Surface offsets in 64 bits. Without it they are computed in 32 bits,
     * which the caller has checked with mali_meta_offsets_fit32. */
    uint8_t wide;

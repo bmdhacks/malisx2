@@ -715,7 +715,8 @@ copy_to_image_frag(struct mali_cmd_buffer *cmd, const struct mali_image *img, un
 #endif
 
 /* Blocks of an AFBC plane into a raw surface: the compute copy reading
- * through the texture unit. */
+ * through the texture unit: four blocks per invocation into a linear
+ * surface (a buffer or a linear image), one into a u-interleaved one. */
 static void
 copy_from_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsigned plane,
                unsigned level, unsigned layer, int sx, int sy, const struct copy_surface *dst,
@@ -723,8 +724,9 @@ copy_from_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsign
 {
    if (!w || !h || !layers)
       return;
+   const bool x4 = dst->tile_shift == 0;
    struct mali_meta_copy_key key = {
-      .kind = MALI_META_COPY_TEX,
+      .kind = x4 ? MALI_META_COPY_TEX_X4 : MALI_META_COPY_TEX,
       .wide = !surface_fits32(dst, dx, dy, w, h, layers),
    };
 #if PAN_ARCH < 9
@@ -755,7 +757,7 @@ copy_from_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsign
       .height = h,
       .dst_tile_shift = dst->tile_shift,
    };
-   const uint32_t groups[3] = {DIV_ROUND_UP(w, MALI_META_COPY_WG),
+   const uint32_t groups[3] = {DIV_ROUND_UP(x4 ? DIV_ROUND_UP(w, 4) : w, MALI_META_COPY_WG),
                                DIV_ROUND_UP(h, MALI_META_COPY_WG), layers};
    MALI_PER_ARCH(cmd_dispatch_meta)(cmd, s, &push, sizeof(push), groups,
                           (const uint32_t(*)[8])tex, 1);

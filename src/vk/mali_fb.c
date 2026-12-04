@@ -1460,7 +1460,8 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
 
 /* The end of a pass with resolves: the pass, a barrier so that the
  * resolves' reads see what it stored, then one resolve pass per resolved
- * attachment (mali_cmd_image.c). */
+ * attachment (mali_cmd_image.c), or with multiview one per attachment and
+ * view, on the view's layer. */
 static ATTRIBUTE_NOINLINE void
 end_with_resolves(VkCommandBuffer commandBuffer, struct mali_cmd_buffer *cmd)
 {
@@ -1506,8 +1507,18 @@ end_with_resolves(VkCommandBuffer commandBuffer, struct mali_cmd_buffer *cmd)
       const VkImageAspectFlagBits aspect = i == MALI_FB_RESOLVE_Z   ? VK_IMAGE_ASPECT_DEPTH_BIT
                                            : i == MALI_FB_RESOLVE_S ? VK_IMAGE_ASPECT_STENCIL_BIT
                                                                     : VK_IMAGE_ASPECT_COLOR_BIT;
-      MALI_PER_ARCH(cmd_resolve_pass)(cmd, aspect, &src, dst, &desc->area, 0, 0,
-                                      desc->layer_count);
+      if (unlikely(desc->view_mask)) {
+         /* Multiview: each view's layer, one at a time. */
+         u_foreach_bit(view, desc->view_mask) {
+            struct mali_fb_resolve s1 = src, d1 = *dst;
+            s1.layer += view;
+            d1.layer += view;
+            MALI_PER_ARCH(cmd_resolve_pass)(cmd, aspect, &s1, &d1, &desc->area, 0, 0, 1);
+         }
+      } else {
+         MALI_PER_ARCH(cmd_resolve_pass)(cmd, aspect, &src, dst, &desc->area, 0, 0,
+                                         desc->layer_count);
+      }
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
    }

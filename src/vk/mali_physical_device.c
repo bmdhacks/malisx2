@@ -998,14 +998,19 @@ vk13_shader_features_for_arch(uint32_t arch)
  *  - a null vertex buffer is a Null descriptor in the vertex stage's
  *    driver table (mali_gfx_pack_vs_drv).
  *
- * Not on v7: Bifrost has no Null descriptor and its size queries read the
- * descriptor's fields with nothing to test, and frame generation also
- * needs the Vulkan memory model, which v7 does not offer.
+ * v7 (Bifrost) has no Null descriptor. A device with the feature enabled
+ * makes stand-ins that read zero and absorb writes (mali_descriptor_set.h,
+ * struct mali_v7_null_descs): a zero 1x1 Texture marked in word 0 for
+ * images, a sink Attribute Buffer of texel size 0 for storage images and
+ * texel buffers, a zero Uniform Buffer entry, the memory sink for storage
+ * buffers, and a constant-zero attribute format for vertex buffers. Its
+ * size, level, sample count and LOD queries test the mark or the texel
+ * size and answer 0, in every shader.
  */
 static bool
 null_descriptor_for_arch(uint32_t arch)
 {
-   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /*
@@ -2057,7 +2062,8 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    }
 
    /* VK_EXT_robustness2 (null_descriptor_for_arch): what buffer descriptor
-    * sizes are rounded up to (mali_descriptor_set.c pack_buffer). */
+    * sizes are rounded up to (mali_descriptor_set.c pack_buffer; on v7 the
+    * Uniform Buffer's 16-byte entries and mali_v7_ssbo_addr). */
    if (null_descriptor_for_arch(pdev->arch)) {
       props->robustStorageBufferAccessSizeAlignment = 4;
       props->robustUniformBufferAccessSizeAlignment = 16;

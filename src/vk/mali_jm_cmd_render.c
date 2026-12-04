@@ -194,6 +194,9 @@ MALI_PER_ARCH(cmd_render_tiler)(struct mali_cmd_buffer *cmd)
    if (b->heap_slot < 0 && !mali_jm_heap_take(cmd, b))
       return false;
 
+   if (unlikely(r->samples_from_draw))
+      MALI_PER_ARCH(fb_draw_samples)(cmd);
+
    const uint32_t layers = MAX2(r->desc.layer_count, 1);
    struct mali_ptr p = mali_cmd_alloc(cmd, (uint64_t)layers * pan_size(TILER_CONTEXT), 64);
    if (!p.cpu)

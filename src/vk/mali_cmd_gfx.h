@@ -281,8 +281,10 @@ struct mali_render_state {
    uint32_t minx, miny, maxx, maxy;
    bool partial_tiles;
    /* Samples per pixel of the pass: its attachments' (1 or 4; mali_fb.c
-    * fb_begin). */
+    * fb_begin), or for a pass without attachments its first draw's
+    * (samples_from_draw, mali_fb_draw_samples). */
    uint8_t samples;
+   bool samples_from_draw;
 
    /* The part of the bounding box the pass's draws can reach (their
     * scissor boxes), for the depth preload's frame-shader mode
@@ -492,6 +494,12 @@ MALI_PER_ARCH_DECL(void, cmd_render_tiler_set_provoking_vertex,
  */
 MALI_PER_ARCH_DECL(bool, fb_begin,
                    (struct mali_cmd_buffer *cmd, const struct mali_render_desc *desc));
+
+/* A pass without attachments takes its sample count from its first draw's
+ * rasterization samples (Vulkan has every draw of such a pass agree):
+ * called by cmd_render_tiler when r->samples_from_draw, before the tiler
+ * contexts are packed. */
+MALI_PER_ARCH_DECL(void, fb_draw_samples, (struct mali_cmd_buffer *cmd));
 
 /* Whether the pass needs fragment work: it tiled something, or a stored
  * target is cleared or always written. */

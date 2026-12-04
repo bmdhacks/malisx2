@@ -158,6 +158,9 @@ MALI_PER_ARCH(cmd_render_tiler)(struct mali_cmd_buffer *cmd)
    if (!mali_fb_alloc_tsd(cmd, r))
       return false;
 
+   if (unlikely(r->samples_from_draw))
+      MALI_PER_ARCH(fb_draw_samples)(cmd);
+
    const uint32_t layers = MAX2(r->desc.layer_count, 1);
    const uint32_t td_count = DIV_ROUND_UP(layers, MALI_LAYERS_PER_TILER_CTX);
    struct mali_ptr p = mali_cmd_alloc(cmd, td_count * pan_size(TILER_CONTEXT), 64);

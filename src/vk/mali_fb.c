@@ -249,7 +249,7 @@ tile_dims(uint32_t pixels, uint32_t *w, uint32_t *h)
 /* pan_select_fb_tile_size: the largest power-of-two tile whose colour and
  * depth, every sample of them, fit half the tile buffer (the other half
  * lets the GPU pipeline tiles). */
-static void
+static ALWAYS_INLINE void
 select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
 {
    uint32_t rt_budget, z_budget;
@@ -309,7 +309,7 @@ target_is_afbc(const struct mali_fb_target *t)
 }
 
 /* The pass's samples: its first attachment's (Vulkan has every attachment
- * of a pass agree). */
+ * of a pass agree); 0 without attachments. */
 static unsigned
 pass_samples(const struct mali_render_desc *desc)
 {
@@ -321,7 +321,7 @@ pass_samples(const struct mali_render_desc *desc)
       return desc->z.image->vk.samples;
    if (desc->s.image)
       return desc->s.image->vk.samples;
-   return 1;
+   return 0;
 }
 
 bool
@@ -337,7 +337,11 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
    r->crc_rt = -1;
    cmd->passes++;
 
-   r->samples = pass_samples(desc);
+   /* An application pass without attachments takes its draws' samples
+    * (fb_draw_samples); an internal one is single-sampled. */
+   const unsigned samples = pass_samples(desc);
+   r->samples = MAX2(samples, 1);
+   r->samples_from_draw = !samples && !desc->blit;
 
    select_tile_size(cmd, r);
 
@@ -412,6 +416,20 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
 
    cmd->gfx.draw.dirty = MALI_GFX_DIRTY_ALL;
    return any_preload;
+}
+
+void
+MALI_PER_ARCH(fb_draw_samples)(struct mali_cmd_buffer *cmd)
+{
+   struct mali_render_state *r = &cmd->gfx.render;
+   const struct mali_graphics_pipeline *p = cmd->gfx.draw.pipeline;
+   r->samples_from_draw = false;
+   if (!p)
+      return;
+   const struct vk_dynamic_graphics_state *st =
+      p->bind.dynamic ? &cmd->vk.dynamic_graphics_state : &p->state;
+   r->samples = st->ms.rasterization_samples == 4 ? 4 : 1;
+   select_tile_size(cmd, r);
 }
 
 bool

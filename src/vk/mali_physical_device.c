@@ -1073,7 +1073,7 @@ variable_pointers_for_arch(uint32_t arch)
 static bool
 expect_assume_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* VK_KHR_shader_subgroup_uniform_control_flow: the execution mode is a hint

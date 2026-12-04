@@ -684,6 +684,15 @@ int64_for_arch(uint32_t arch)
    return arch == 7;
 }
 
+/* 64-bit buffer and shared atomics: exchange and compare-exchange are
+ * Bifrost's AXCHG.i64 and ACMPXCHG.i64; the arithmetic ones are
+ * compare-exchange loops (Mesa's bifrost_nir.c, v6 to v8). Checked on v7. */
+static bool
+atomic_int64_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
 /*
  * Indirect draws with more than one command (multiDrawIndirect), a first
  * instance taken from the command (drawIndirectFirstInstance), and the
@@ -976,6 +985,7 @@ device_extensions_for_arch(uint32_t arch)
    ext.KHR_8bit_storage = storage8_for_arch(arch);
    ext.KHR_16bit_storage = storage16_for_arch(arch);
    ext.KHR_shader_float16_int8 = int8_for_arch(arch) || float16_for_arch(arch);
+   ext.KHR_shader_atomic_int64 = atomic_int64_for_arch(arch);
 
    ext.KHR_buffer_device_address = bda_for_arch(arch);
    ext.KHR_uniform_buffer_standard_layout = ubo_std_layout_for_arch(arch);
@@ -1269,6 +1279,8 @@ get_features(struct vk_features *f, uint32_t arch)
       .shaderInt8 = int8_for_arch(arch),
       .shaderFloat16 = float16_for_arch(arch),
       .shaderInt64 = int64_for_arch(arch),
+      .shaderBufferInt64Atomics = atomic_int64_for_arch(arch),
+      .shaderSharedInt64Atomics = atomic_int64_for_arch(arch),
       .storageInputOutput16 = float16_for_arch(arch),
 
       /* VK_KHR_buffer_device_address and

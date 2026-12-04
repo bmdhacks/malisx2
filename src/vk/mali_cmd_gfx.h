@@ -17,7 +17,7 @@
  * the mali_jm_* files on v7 and v9): every function below has a mali_v7_,
  * a mali_v9_ and a mali_v11_ variant (MALI_PER_ARCH), except where an #if
  * limits one to some arches (cmd_run_fullscreen: v7 has no Fullscreen
- * job; meta_copy_tex_get, which v7 replaces with meta_copy_tex_fmt_get).
+ * job).
  */
 
 #ifndef MALI_CMD_GFX_H
@@ -40,6 +40,7 @@
 
 struct mali_cmd_buffer;
 struct mali_device;
+struct nir_shader;
 struct mali_graphics_pipeline;
 struct mali_image;
 struct mali_shader;
@@ -652,6 +653,9 @@ struct mali_meta_fs_key {
     * an AFBC target is written in (dst) or an AFBC source read in (src). */
    uint8_t copy_dst_fmt, copy_src_fmt;
    uint8_t query_reports;      /* QUERY: 64-bit counters summed per query */
+   /* COPY, COPY_OUT, STORE: raw surface offsets in 64 bits, as
+    * mali_meta_copy_key::wide. */
+   uint8_t copy_wide;
 };
 
 /*
@@ -733,9 +737,9 @@ MALI_PER_ARCH_DECL(void, meta_gfx_finish, (struct mali_device *dev));
 
 /*
  * Raw block copies between image planes and buffers (mali_cmd_image.c),
- * one invocation per texel block of 2^elem_log2 bytes. A surface is
- * addressed as linear rows or as u-interleaved tiles of 2^tile_shift
- * blocks square (pan_tiling.c's layout; tile_shift 0 is linear).
+ * compute shaders over the blocks of the copy. A surface is addressed as
+ * linear rows or as u-interleaved tiles of 2^tile_shift blocks square
+ * (pan_tiling.c's layout; tile_shift 0 is linear).
  */
 struct mali_meta_copy_push {
    uint64_t src, dst;
@@ -748,33 +752,68 @@ struct mali_meta_copy_push {
 
 #define MALI_META_COPY_WG 8
 
-MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_get,
-                   (struct mali_cmd_buffer *cmd, unsigned elem_log2));
+enum mali_meta_copy_kind {
+   /* One block per invocation, read raw from memory. */
+   MALI_META_COPY_RAW,
+   /* Linear -> u-interleaved (tile shift 4), one 4x4 group of blocks per
+    * invocation, blocks of 1, 2 or 4 bytes. The 16 blocks of an aligned
+    * 4x4 group are contiguous in a u-interleaved tile, so each invocation
+    * stores them with one to four 16-byte stores. width and height in the
+    * push are in groups; dst_x and dst_y must be multiples of 4. */
+   MALI_META_COPY_QUAD,
+   /* One block per invocation, read through texture 0 (a 2D array of the
+    * copied layers) at (src_x + x, src_y + y, z): for AFBC sources, which
+    * have no raw addressing. v9 and later read it in the uint format of
+    * the block size; v7 reads it in the copy format `fmt` (not RAW) and
+    * packs it into the block's bits, because v7 cannot read an AFBC plane
+    * in the uint format of its block size. */
+   MALI_META_COPY_TEX,
+   MALI_META_COPY_KIND_COUNT,
+};
+
+struct mali_meta_copy_key {
+   uint8_t kind;        /* enum mali_meta_copy_kind */
+   uint8_t elem_log2;   /* log2 of the block size in bytes; v7 TEX: unused */
+   uint8_t fmt;         /* v7 TEX: enum mali_meta_copy_fmt; else RAW */
+   /* Surface offsets in 64 bits. Without it they are computed in 32 bits,
+    * which the caller has checked with mali_meta_offsets_fit32. */
+   uint8_t wide;
+};
 
 /*
- * The raw copy from a linear surface into a u-interleaved one (tile shift
- * 4), one invocation per 4x4 group of blocks, for blocks of 1, 2 or 4
- * bytes. The 16 blocks of an aligned 4x4 group are contiguous in a
- * u-interleaved tile, so each invocation stores them with one to four
- * 16-byte stores. width and height in the push are in groups; dst_x and
- * dst_y must be multiples of 4.
+ * One past the last byte, counted from block (0, 0) of the first layer,
+ * that blocks [x, x + w) x [y, y + h) of layers [0, layers) of a surface
+ * reach as the copy shaders address it. For a u-interleaved surface the
+ * last tile is counted whole. w, h and layers are not 0.
  */
-MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_quad_get,
-                   (struct mali_cmd_buffer *cmd, unsigned elem_log2));
+static inline uint64_t
+mali_meta_surface_end(uint64_t layer_stride, uint32_t row_stride, uint32_t tile_shift,
+                      unsigned elem, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                      uint32_t layers)
+{
+   const uint64_t tx = ((uint64_t)x + w - 1) >> tile_shift;
+   const uint64_t ty = ((uint64_t)y + h - 1) >> tile_shift;
+   return ty * row_stride + ((tx + 1) << (2 * tile_shift)) * elem +
+          (uint64_t)(layers - 1) * layer_stride;
+}
 
-#if !defined(PAN_ARCH) || PAN_ARCH >= 9
-/* The same copy with the source read through texture 0 (a 2D array of the
- * copied layers, in the uint format of the block size) at (src_x + x,
- * src_y + y, z): for AFBC sources, which have no raw addressing. */
-MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_tex_get,
-                   (struct mali_cmd_buffer *cmd, unsigned elem_log2));
-#else
-/* v7: the same copy with the source, an AFBC plane, read through texture 0
- * in the copy format `fmt` (not RAW) and packed into the block's bits.
- * v7 cannot read an AFBC plane in the uint format of its block size. */
-MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_tex_fmt_get,
-                   (struct mali_cmd_buffer *cmd, enum mali_meta_copy_fmt fmt));
-#endif
+/* Whether a surface ending at `end` (mali_meta_surface_end) has every
+ * offset, and every partial sum of one, below 2^32: the copy shaders may
+ * then compute them in 32 bits. Allocations reach 8 GiB, so a copy can
+ * span more. */
+static inline bool
+mali_meta_offsets_fit32(uint64_t end)
+{
+   return end <= (UINT64_C(1) << 32);
+}
+
+/* The copy shader for a key, cached for the device's lifetime. NULL on
+ * failure (the command buffer gets VK_ERROR_OUT_OF_DEVICE_MEMORY). */
+MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_shader,
+                   (struct mali_cmd_buffer *cmd, const struct mali_meta_copy_key *key));
+/* Its NIR, before the driver's lowering. */
+MALI_PER_ARCH_DECL(struct nir_shader *, meta_copy_nir,
+                   (struct mali_device *dev, const struct mali_meta_copy_key *key));
 
 /* Frame shader Draw descriptors of a framebuffer descriptor: colour preload,
  * depth/stencil preload, post-frame (panvk's slots 0, 1, 2). On v7 every

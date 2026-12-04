@@ -8,8 +8,10 @@
  *
  *  - vkCmdCopyImage, vkCmdCopyBufferToImage, vkCmdCopyImageToBuffer: raw
  *    block copies in a compute shader that addresses linear and
- *    u-interleaved surfaces itself (mali_meta_copy_get), on the compute
+ *    u-interleaved surfaces itself (mali_meta_copy_shader), on the compute
  *    subqueue like the buffer copies (the blob copies with compute too).
+ *    Their surface offsets are 32-bit unless the copy reaches 4 GiB from a
+ *    surface's base (surface_fits32), which an 8 GiB allocation allows.
  *    Compressed images copy whole blocks.
  *  - vkCmdClearColorImage, vkCmdClearDepthStencilImage: a render pass per
  *    mip level that clears through the tile buffer and draws nothing, so
@@ -135,6 +137,17 @@ buffer_surface(const struct vk_buffer *buf, const VkBufferImageCopy2 *r,
    s->layer_stride = (uint64_t)DIV_ROUND_UP(img_h, img->block_h) * s->row_stride;
 }
 
+/* Whether the copy shaders may address blocks [x, x + w) x [y, y + h) of
+ * layers [0, layers) of s with 32-bit offsets. w, h and layers are not 0. */
+static bool
+surface_fits32(const struct copy_surface *s, int x, int y, uint32_t w, uint32_t h,
+               uint32_t layers)
+{
+   return mali_meta_offsets_fit32(mali_meta_surface_end(s->layer_stride, s->row_stride,
+                                                        s->tile_shift, s->block_bytes, x, y,
+                                                        w, h, layers));
+}
+
 static void
 dispatch_copy(struct mali_cmd_buffer *cmd, const struct copy_surface *src, int sx, int sy,
               const struct copy_surface *dst, int dx, int dy, uint32_t w_blocks,
@@ -147,11 +160,18 @@ dispatch_copy(struct mali_cmd_buffer *cmd, const struct copy_surface *src, int s
       vk_logw(VK_LOG_OBJS(cmd), "malisx2: copies of %u-byte blocks are not supported", bytes);
       return;
    }
+   const bool wide = !surface_fits32(src, sx, sy, w_blocks, h_blocks, layers) ||
+                     !surface_fits32(dst, dx, dy, w_blocks, h_blocks, layers);
    /* Linear -> u-interleaved at an aligned spot: the 4x4 groups go through
     * the quad copy, the ragged right and bottom edges through this one. */
    if (bytes <= 4 && src->tile_shift == 0 && dst->tile_shift == 4 && !(dx & 3) && !(dy & 3) &&
        w_blocks >= 4 && h_blocks >= 4) {
-      const struct mali_shader *q = MALI_PER_ARCH(meta_copy_quad_get)(cmd, util_logbase2(bytes));
+      const struct mali_meta_copy_key qk = {
+         .kind = MALI_META_COPY_QUAD,
+         .elem_log2 = util_logbase2(bytes),
+         .wide = wide,
+      };
+      const struct mali_shader *q = MALI_PER_ARCH(meta_copy_shader)(cmd, &qk);
       if (!q)
          return;
       const uint32_t qw = w_blocks / 4, qh = h_blocks / 4;
@@ -183,7 +203,12 @@ dispatch_copy(struct mali_cmd_buffer *cmd, const struct copy_surface *src, int s
       return;
    }
 
-   const struct mali_shader *s = MALI_PER_ARCH(meta_copy_get)(cmd, util_logbase2(bytes));
+   const struct mali_meta_copy_key key = {
+      .kind = MALI_META_COPY_RAW,
+      .elem_log2 = util_logbase2(bytes),
+      .wide = wide,
+   };
+   const struct mali_shader *s = MALI_PER_ARCH(meta_copy_shader)(cmd, &key);
    if (!s)
       return;
 
@@ -354,6 +379,7 @@ copy_to_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsigned
       .layered = layers > 1,
       .copy_src_tex = src->img != NULL,
       .copy_elem_log2 = util_logbase2(elem),
+      .copy_wide = !src->img && !surface_fits32(&src->raw, src->x, src->y, w, h, layers),
    };
    key.rt_op[0] = MALI_META_FS_COPY;
    key.rt_type[0] = MALI_META_FS_UINT;
@@ -478,6 +504,8 @@ copy_to_buffer_frag(struct mali_cmd_buffer *cmd, const struct mali_image *img, u
    struct mali_meta_fs_key key = {
       .copy_src_tex = afbc,
       .copy_elem_log2 = util_logbase2(src->block_bytes),
+      .copy_wide = (!afbc && !surface_fits32(src, sx, sy, w, h, 1)) ||
+                   !surface_fits32(dst, 0, 0, w, h, 1),
    };
    key.rt_op[0] = MALI_META_FS_STORE;
    key.rt_type[0] = MALI_META_FS_UINT;
@@ -578,6 +606,7 @@ copy_to_buffer_rt(struct mali_cmd_buffer *cmd, const struct mali_image *img, uns
    struct mali_meta_fs_key key = {
       .copy_src_tex = afbc,
       .copy_elem_log2 = util_logbase2(elem),
+      .copy_wide = !afbc && !surface_fits32(src, sx, sy, w, h, 1),
    };
    key.rt_op[0] = MALI_META_FS_COPY_OUT;
    key.rt_type[0] = MALI_META_FS_UINT;
@@ -652,6 +681,7 @@ copy_to_image_frag(struct mali_cmd_buffer *cmd, const struct mali_image *img, un
 
    struct mali_meta_fs_key key = {
       .copy_elem_log2 = util_logbase2(dst->block_bytes),
+      .copy_wide = !surface_fits32(src, 0, 0, w, h, 1) || !surface_fits32(dst, dx, dy, w, h, 1),
    };
    key.rt_op[0] = MALI_META_FS_STORE;
    key.rt_type[0] = MALI_META_FS_UINT;
@@ -693,14 +723,17 @@ copy_from_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsign
 {
    if (!w || !h || !layers)
       return;
+   struct mali_meta_copy_key key = {
+      .kind = MALI_META_COPY_TEX,
+      .wide = !surface_fits32(dst, dx, dy, w, h, layers),
+   };
 #if PAN_ARCH < 9
    /* v7: read in the plane's own format, packed into bits in the shader. */
-   const struct mali_shader *s =
-      MALI_PER_ARCH(meta_copy_tex_fmt_get)(cmd, v7_copy_fmt(img, plane));
+   key.fmt = v7_copy_fmt(img, plane);
 #else
-   const unsigned elem = util_format_get_blocksize(img->planes[plane].format);
-   const struct mali_shader *s = MALI_PER_ARCH(meta_copy_tex_get)(cmd, util_logbase2(elem));
+   key.elem_log2 = util_logbase2(util_format_get_blocksize(img->planes[plane].format));
 #endif
+   const struct mali_shader *s = MALI_PER_ARCH(meta_copy_shader)(cmd, &key);
    if (!s)
       return;
 

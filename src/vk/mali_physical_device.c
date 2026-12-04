@@ -1043,12 +1043,16 @@ subgroup_ops_for_arch(uint32_t arch)
    return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
-/* Logic ops run in the blend shader (mali_blend.c): v7 and the
- * command-stream arches. Not v9 yet. */
+/* Logic ops run in the blend shader (mali_blend.c, nir_color_logicop), on
+ * every arch: a target with a logic op takes the blend shader path
+ * (mali_pipeline_state.c pack_blend), whose Blend descriptor code v9 shares
+ * with v10 and later (mali_cmd_state.h mali_gfx_blend). The logic op enable
+ * of VK_EXT_extended_dynamic_state3 follows this, as it is the same bake
+ * input set at draw time. */
 static bool
 logic_op_for_arch(uint32_t arch)
 {
-   return arch == 7 || csf_ext_for_arch(arch);
+   return arch == 7 || arch == 9 || csf_ext_for_arch(arch);
 }
 
 /* VK_KHR_shader_float_controls2: the SPIR-V parser turns each
@@ -1364,8 +1368,7 @@ get_features(struct vk_features *f, uint32_t arch)
       .tessellationShader = MALI_WITH_POLY && csf_ext_for_arch(arch),
       .sampleRateShading = true,
       .dualSrcBlend = dual_src_blend_for_arch(arch),
-      /* Logic ops run in the blend shader (mali_blend.c): v7, and the
-       * command-stream frontend (nir_color_logicop, as on panvk). */
+      /* Logic ops run in the blend shader (logic_op_for_arch). */
       .logicOp = logic_op_for_arch(arch),
       .multiDrawIndirect = draw_indirect_for_arch(arch),
       .drawIndirectFirstInstance = draw_indirect_for_arch(arch),

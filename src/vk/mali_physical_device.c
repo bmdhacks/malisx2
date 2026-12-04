@@ -894,12 +894,15 @@ arm_wsi_layer_loaded(void)
  * customBorderColorWithoutFormat holds on v7 because v7_afbc_format
  * (mali_image.c) makes only R8, RG8 and RGBA8 AFBC: a BGR-order AFBC image
  * on v7 would need the border colour's red and blue swapped per format, as
- * panvk does (panvk_afbc_reswizzle_border_color), and would end it.
+ * panvk does (panvk_afbc_reswizzle_border_color), and would end it. On v9
+ * and later the component order of every image, AFBC or not, is in the
+ * Texture's format and the Texture's swizzle is the view's alone
+ * (mali_image_view.c), so no format changes the border colour there either.
  */
 static bool
 custom_border_color_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* VK_EXT_non_seamless_cube_map (nonSeamlessCubeMap): the Sampler's

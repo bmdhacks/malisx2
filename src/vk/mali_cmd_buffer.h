@@ -155,6 +155,9 @@ struct mali_cmd_buffer {
       struct mali_gfx_draw_state draw;
       /* The render pass instance being recorded (mali_cmd_render.c). */
       struct mali_render_state render;
+      /* The resolves the current render pass instance ends with
+       * (mali_fb.c CmdBeginRendering, CmdEndRendering). */
+      struct mali_fb_resolves resolve;
    } gfx;
 
    /* Cached copies of push descriptor sets (outside gfx/compute, which a

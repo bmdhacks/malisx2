@@ -190,6 +190,29 @@ struct mali_fb_target {
    bool always_write;
 };
 
+/*
+ * A resolve at the end of a render pass instance: where a multisampled
+ * attachment is resolved to (VkRenderingAttachmentInfo's resolve image
+ * view and mode). Kept beside the pass, not in it (mali_fb.c), so that a
+ * pass without resolves copies and clears no more than before.
+ */
+struct mali_fb_resolve {
+   const struct mali_image *image;
+   unsigned plane;
+   unsigned level;
+   unsigned layer;
+   enum pipe_format format;
+   VkResolveModeFlagBits mode;
+};
+
+#define MALI_FB_RESOLVE_Z 8
+#define MALI_FB_RESOLVE_S 9
+
+struct mali_fb_resolves {
+   uint32_t mask;                   /* bit i: rt[i]; MALI_FB_RESOLVE_Z, _S */
+   struct mali_fb_resolve rt[8], z, s;
+};
+
 struct mali_meta_fs_key;
 struct mali_meta_fs_push;
 
@@ -640,6 +663,13 @@ enum mali_meta_fs_op {
                                 * MALI_META_QUERY_ROW), what the compute copy
                                 * writes (build_query_copy_nir); no colour
                                 * output, render target 0 only, no target. */
+   MALI_META_FS_RESOLVE,       /* inside the area, the multisampled texture 0
+                                * (1 << ms_log2 samples) at the fragment's
+                                * position + copy_delta resolved: colour by
+                                * the average (float and normalized
+                                * formats only); outside,
+                                * texture 1 (the target itself). Render
+                                * target 0. */
 };
 
 /* MALI_META_FS_QUERY: queries per row of the pass. */
@@ -744,6 +774,19 @@ struct mali_meta_fs_push {
 
 /* The compiled shader for a key, cached for the device's lifetime. NULL on
  * failure (the command buffer gets VK_ERROR_OUT_OF_DEVICE_MEMORY). */
+/* A resolve pass (mali_cmd_image.c): the multisampled `src` resolved into
+ * `dst` (colour by its format) over `area` of dst, `layers` layers, src
+ * read at dst's position + (dx, dy). aspect: colour (depth and stencil
+ * are not resolved yet). */
+MALI_PER_ARCH_DECL(void, cmd_resolve_pass,
+                   (struct mali_cmd_buffer *cmd, VkImageAspectFlagBits aspect,
+                    const struct mali_fb_resolve *src, const struct mali_fb_resolve *dst,
+                    const VkRect2D *area, int32_t dx, int32_t dy, uint32_t layers));
+
+/* The NIR of an internal fragment shader, before the driver's lowering
+ * (for tests). */
+MALI_PER_ARCH_DECL(struct nir_shader *, meta_fs_nir,
+                   (struct mali_device *dev, const struct mali_meta_fs_key *key));
 MALI_PER_ARCH_DECL(const struct mali_shader *, meta_fs_get,
                    (struct mali_cmd_buffer *cmd, const struct mali_meta_fs_key *key));
 MALI_PER_ARCH_DECL(void, meta_gfx_finish, (struct mali_device *dev));

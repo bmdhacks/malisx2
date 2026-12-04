@@ -464,6 +464,9 @@ struct mali_cmd_buffer {
       /* regs/regs_valid are the v11 register record; unused here. */
       struct mali_gfx_draw_state draw;
       struct mali_render_state render;
+      /* The resolves the current render pass instance ends with
+       * (mali_fb.c CmdBeginRendering, CmdEndRendering). */
+      struct mali_fb_resolves resolve;
    } gfx;
 
    /* Cached copies of push descriptor sets (outside gfx/compute, which a

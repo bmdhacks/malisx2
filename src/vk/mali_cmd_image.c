@@ -1487,3 +1487,116 @@ MALI_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer, const VkBlitImageInf
 #endif
    }
 }
+
+/* ---------------------------------------------------------------------- */
+/* Resolves                                                                */
+
+/*
+ * One resolve pass: a render pass on dst whose frame shader (the blit
+ * pass's, MALI_META_FS_RESOLVE) writes the resolved samples of src inside
+ * `area` and keeps dst's own pixels outside it, on every tile. Colour
+ * only so far.
+ */
+void
+MALI_PER_ARCH(cmd_resolve_pass)(struct mali_cmd_buffer *cmd, VkImageAspectFlagBits aspect,
+                                const struct mali_fb_resolve *src,
+                                const struct mali_fb_resolve *dst, const VkRect2D *area,
+                                int32_t dx, int32_t dy, uint32_t layers)
+{
+   const uint32_t w = u_minify(dst->image->vk.extent.width, dst->level);
+   const uint32_t h = u_minify(dst->image->vk.extent.height, dst->level);
+   const int32_t x0 = MAX2(area->offset.x, 0), y0 = MAX2(area->offset.y, 0);
+   const int32_t x1 = MIN2(area->offset.x + (int32_t)area->extent.width, (int32_t)w);
+   const int32_t y1 = MIN2(area->offset.y + (int32_t)area->extent.height, (int32_t)h);
+   if (x1 <= x0 || y1 <= y0 || !layers)
+      return;
+   /* Integer colour (resolved by sample 0) is not resolved yet. */
+   if (util_format_is_pure_integer(dst->format))
+      return;
+
+   struct mali_meta_fs_key key = {
+      .layered = layers > 1,
+      .ms_log2 = util_logbase2(src->image->vk.samples),
+   };
+   struct mali_render_desc d = {
+      .width = w,
+      .height = h,
+      .area = {{x0, y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}},
+      .layer_count = layers,
+   };
+   const struct mali_fb_target t = {
+      .image = dst->image,
+      .plane = dst->plane,
+      .level = dst->level,
+      .layer = dst->layer,
+      .format = dst->format,
+      .load = MALI_ATT_LOAD_DONT_CARE,
+      .store = true,
+      .always_write = true,
+   };
+   assert(aspect == VK_IMAGE_ASPECT_COLOR_BIT);
+   key.rt_op[0] = MALI_META_FS_RESOLVE;
+   key.rt_type[0] = fs_type(dst->format);
+   d.rt_count = 1;
+   d.rt[0] = t;
+
+   const struct mali_meta_fs_push push = {
+      .area = {x0, y0, x1 - 1, y1 - 1},
+      .copy_delta = {dx, dy},
+   };
+   uint32_t tex[2][8];
+   if (!MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, src->image, src->plane, src->format,
+                                              src->level, src->layer, layers, tex[0]) ||
+       !MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, dst->image, dst->plane, dst->format,
+                                              dst->level, dst->layer, layers, tex[1])) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   const struct mali_render_blit blit = {
+      .key = &key,
+      .push = &push,
+      .textures = (const uint32_t(*)[8])tex,
+      .texture_count = 2,
+   };
+   d.blit = &blit;
+   transfer_pass(cmd, &d);
+}
+
+/* vkCmdResolveImage2: colour, each region one resolve pass. */
+VKAPI_ATTR void VKAPI_CALL
+MALI_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *info)
+{
+   VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(mali_image, src, info->srcImage);
+   VK_FROM_HANDLE(mali_image, dst, info->dstImage);
+#if PAN_ARCH < 9
+   dst->fresh = false;
+#endif
+
+   if (cmd->gfx.render.active)
+      return;
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkImageResolve2 *r = &info->pRegions[i];
+      const struct mali_fb_resolve s = {
+         .image = src,
+         .level = r->srcSubresource.mipLevel,
+         .layer = r->srcSubresource.baseArrayLayer,
+         .format = src->planes[0].format,
+      };
+      const struct mali_fb_resolve d = {
+         .image = dst,
+         .level = r->dstSubresource.mipLevel,
+         .layer = r->dstSubresource.baseArrayLayer,
+         .format = dst->planes[0].format,
+      };
+      const VkRect2D area = {{r->dstOffset.x, r->dstOffset.y},
+                             {r->extent.width, r->extent.height}};
+      MALI_PER_ARCH(cmd_resolve_pass)(cmd, VK_IMAGE_ASPECT_COLOR_BIT, &s, &d, &area,
+                                      r->srcOffset.x - r->dstOffset.x,
+                                      r->srcOffset.y - r->dstOffset.y,
+                                      vk_image_subresource_layer_count(&dst->vk,
+                                                                       &r->dstSubresource));
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+}

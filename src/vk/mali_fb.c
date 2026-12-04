@@ -1240,6 +1240,50 @@ set_target(struct mali_fb_target *t, const struct mali_image_view *view, unsigne
 }
 
 /*
+ * Where the multisampled attachment att resolves to at the end of the pass
+ * (aspect: the aspect of the resolve image it writes). The pass then
+ * stores the attachment whatever its store op, for the resolve pass to
+ * read. Returns whether there is a resolve.
+ */
+static bool
+set_resolve(struct mali_fb_resolve *res, struct mali_fb_target *t,
+            const VkRenderingAttachmentInfo *att, VkImageAspectFlagBits aspect)
+{
+   if (!t->image || t->image->vk.samples <= 1 || !att->resolveImageView)
+      return false;
+   VK_FROM_HANDLE(mali_image_view, view, att->resolveImageView);
+   const struct mali_image *img = container_of(view->vk.image, struct mali_image, vk);
+   const unsigned plane = mali_image_aspect_plane(img, aspect);
+   res->image = img;
+   res->plane = plane;
+   res->level = view->vk.base_mip_level;
+   res->layer = view->vk.base_array_layer;
+   res->format = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                    ? vk_format_to_pipe_format(view->vk.view_format)
+                    : img->planes[plane].format;
+   res->mode = att->resolveMode;
+   t->store = true;
+   return true;
+}
+
+/* The resolves of a render pass instance (cmd->gfx.resolve), for
+ * CmdEndRendering. */
+static ATTRIBUTE_NOINLINE void
+record_resolves(struct mali_cmd_buffer *cmd, struct mali_render_desc *d,
+                const VkRenderingInfo *info)
+{
+   struct mali_fb_resolves *res = &cmd->gfx.resolve;
+   uint32_t mask = 0;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
+      if (info->pColorAttachments[i].resolveMode &&
+          set_resolve(&res->rt[i], &d->rt[i], &info->pColorAttachments[i],
+                      VK_IMAGE_ASPECT_COLOR_BIT))
+         mask |= BITFIELD_BIT(i);
+   }
+   res->mask = mask;
+}
+
+/*
  * A render pass instance split by suspending and resuming is one instance to
  * the application: its load ops apply where it begins and its store ops
  * where it ends. Here each part is a pass of its own, so a part that is
@@ -1315,6 +1359,8 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
    };
    uint32_t w = UINT32_MAX, h = UINT32_MAX;
    bool bound = false;
+   /* Some attachment has a resolve mode (record_resolves). */
+   uint32_t resolve_modes = 0;
 
    if (info->viewMask)
       vk_logw(VK_LOG_OBJS(cmd), "malisx2: multiview rendering is not supported");
@@ -1327,6 +1373,7 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
          continue;
       set_target(&d.rt[i], view, 0, vk_format_to_pipe_format(view->vk.view_format), att);
       d.clear_color[i] = att->clearValue.color;
+      resolve_modes |= att->resolveMode;
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);
       bound = true;
@@ -1373,14 +1420,80 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
    d.height = MAX2(d.height, 1);
    d.layer_count = MAX2(d.layer_count, 1);
 
+   /* Resolves happen where the instance ends: not after a suspending part.
+    * Without any, cmd->gfx.resolve.mask stays 0 (CmdEndRendering clears
+    * it). */
+   if (unlikely(resolve_modes) && !(info->flags & VK_RENDERING_SUSPENDING_BIT))
+      record_resolves(cmd, &d, info);
+
    if (info->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
       split_pass(commandBuffer, &d, info);
    MALI_PER_ARCH(cmd_render_begin)(cmd, &d);
+}
+
+/* The end of a pass with resolves: the pass, a barrier so that the
+ * resolves' reads see what it stored, then one resolve pass per resolved
+ * attachment (mali_cmd_image.c). */
+static ATTRIBUTE_NOINLINE void
+end_with_resolves(VkCommandBuffer commandBuffer, struct mali_cmd_buffer *cmd)
+{
+   /* The resolve passes reuse the render state: keep the pass's targets. */
+   const struct mali_render_desc d = cmd->gfx.render.desc;
+   const struct mali_render_desc *desc = &d;
+   MALI_PER_ARCH(cmd_render_end)(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   MALI_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &dep);
+
+   const struct mali_fb_resolves *res = &cmd->gfx.resolve;
+   u_foreach_bit(i, res->mask) {
+      const struct mali_fb_target *t = i == MALI_FB_RESOLVE_Z   ? &desc->z
+                                       : i == MALI_FB_RESOLVE_S ? &desc->s
+                                                                : &desc->rt[i];
+      const struct mali_fb_resolve *dst = i == MALI_FB_RESOLVE_Z   ? &res->z
+                                          : i == MALI_FB_RESOLVE_S ? &res->s
+                                                                   : &res->rt[i];
+      const struct mali_fb_resolve src = {
+         .image = t->image,
+         .plane = t->plane,
+         .level = t->level,
+         .layer = t->layer,
+         .format = t->format,
+      };
+      const VkImageAspectFlagBits aspect = i == MALI_FB_RESOLVE_Z   ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                           : i == MALI_FB_RESOLVE_S ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                                                    : VK_IMAGE_ASPECT_COLOR_BIT;
+      MALI_PER_ARCH(cmd_resolve_pass)(cmd, aspect, &src, dst, &desc->area, 0, 0,
+                                      desc->layer_count);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
-   MALI_PER_ARCH(cmd_render_end)(cmd);
+   if (likely(!cmd->gfx.resolve.mask)) {
+      MALI_PER_ARCH(cmd_render_end)(cmd);
+      return;
+   }
+   end_with_resolves(commandBuffer, cmd);
+   cmd->gfx.resolve.mask = 0;
 }

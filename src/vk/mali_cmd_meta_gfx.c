@@ -186,6 +186,38 @@ fetch_ms(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, nir_def *sam
                     sample);
 }
 
+/* The 1 << ms_log2 samples of a multisampled texture at (x, y, layer)
+ * resolved with `mode` (VkResolveModeFlagBits): sample 0 or their
+ * average. */
+static nir_def *
+resolve_samples(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, unsigned ms_log2,
+                VkResolveModeFlagBits mode, nir_alu_type type)
+{
+   nir_def *v = fetch_ms(b, tex, xy, layer, nir_imm_int(b, 0), type);
+   if (mode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
+      return v;
+   for (unsigned i = 1; i < (1u << ms_log2); i++) {
+      nir_def *s = fetch_ms(b, tex, xy, layer, nir_imm_int(b, i), type);
+      assert(mode == VK_RESOLVE_MODE_AVERAGE_BIT);
+      v = nir_fadd(b, v, s);
+   }
+   if (mode == VK_RESOLVE_MODE_AVERAGE_BIT)
+      v = nir_fmul_imm(b, v, 1.0 / (1u << ms_log2));
+   return v;
+}
+
+/* RESOLVE: inside the area the source texture `tex` resolved at the
+ * fragment's position + copy_delta; outside, texture tex + 1 (the target
+ * itself) where it is. */
+static nir_def *
+resolve_or_keep(nir_builder *b, const struct mali_meta_fs_key *key, unsigned tex, nir_def *xy,
+                nir_def *layer, nir_def *inside, VkResolveModeFlagBits mode, nir_alu_type type)
+{
+   nir_def *delta = push_load(b, 2, 32, offsetof(struct mali_meta_fs_push, copy_delta));
+   nir_def *r = resolve_samples(b, tex, nir_iadd(b, xy, delta), layer, key->ms_log2, mode, type);
+   return nir_bcsel(b, inside, r, fetch(b, tex + 1, xy, layer, type));
+}
+
 /* A preload's fetch of the target it loads: with samples, the sample the
  * invocation runs for (so the shader runs per sample). */
 static nir_def *
@@ -381,7 +413,8 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
                    key->rt_op[i] == MALI_META_FS_BLIT ||
                    key->rt_op[i] == MALI_META_FS_COPY ||
                    key->rt_op[i] == MALI_META_FS_COPY_OUT ||
-                   key->rt_op[i] == MALI_META_FS_STORE;
+                   key->rt_op[i] == MALI_META_FS_STORE ||
+                   key->rt_op[i] == MALI_META_FS_RESOLVE;
    need_area |= key->z_op == MALI_META_FS_CLEAR_IN_AREA ||
                 key->s_op == MALI_META_FS_CLEAR_IN_AREA;
 #if PAN_ARCH < 9
@@ -449,6 +482,11 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
          break;
       case MALI_META_FS_CLEAR_IN_AREA:
          v = nir_bcsel(b, inside, clear, fetch_target(b, key, tex++, xy, layer, type));
+         break;
+      case MALI_META_FS_RESOLVE:
+         /* Vulkan resolves float and normalized colour by the average. */
+         v = resolve_or_keep(b, key, tex, xy, layer, inside, VK_RESOLVE_MODE_AVERAGE_BIT, type);
+         tex += 2;
          break;
       case MALI_META_FS_BLIT: {
          nir_def *uv = blit_coord(b, pos, layer);
@@ -562,6 +600,12 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
    }
 
    return b->shader;
+}
+
+nir_shader *
+MALI_PER_ARCH(meta_fs_nir)(struct mali_device *dev, const struct mali_meta_fs_key *key)
+{
+   return build_fs(dev, key);
 }
 
 const struct mali_shader *

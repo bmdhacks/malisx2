@@ -1081,9 +1081,9 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
 #endif
 #if PAN_ARCH >= 10
       cfg.view_mask = in->view_mask;
-#else
-      assert(!in->view_mask);
 #endif
+      /* v7, v9: no view mask in the tiler; a multiview draw is one draw
+       * per view (mali_jm_cmd_draw.c, mali_jm_cmd_draw_v7.c). */
    }
    out->tiler_flags = tiler.opaque[0];
 

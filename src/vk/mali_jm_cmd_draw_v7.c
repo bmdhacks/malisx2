@@ -45,8 +45,12 @@
  *    (mali_jm_query.c). The query also changes the fragment RSD, whose pixel
  *    kill and ZS update operations are chosen as if the draw wrote depth
  *    (build_fs_rsd, mali_pipeline_state.c rsd_earlyzs);
- *  - no multiview, layered passes draw into layer 0 (as on v9:
- *    mali_jm_cmd_draw.c's file comment).
+ *  - layered passes draw into layer 0 (as on v9: mali_jm_cmd_draw.c's file
+ *    comment). A draw in a multiview pass is drawn once per view
+ *    (draw_views): a Vertex and a Tiler job each, the Tiler job on the
+ *    view's layer's context, with the view index in both stages' FAU
+ *    blocks (gl_ViewIndex is a system value on v7, mali_shader.c). A pass
+ *    without a view mask pays one test per draw call.
  *
  * Job dependencies (Mesa pan_jc.h rules): a stage whose tables were
  * rebuilt gets a descriptor copy job (a Compute job) in front of the
@@ -1063,8 +1067,8 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
          return false;
    }
    if (d->dirty & MALI_GFX_DIRTY_PASS) {
-      /* Layer 0's context (file comment). */
-      t->tiler = mali_jm_pass_tiler(r, 0);
+      /* Layer 0's context, or the view's (file comment). */
+      t->tiler = mali_jm_pass_tiler(r, d->view_index);
       t->tsd = r->tsd;
    }
 
@@ -1595,6 +1599,27 @@ fail:
    cmd->jm.tiler_defer = false;
 }
 
+/* Multiview: draw (or the indirect call) once per view of the pass, with
+ * the view index and the view's layer's context (file comment). Every
+ * stage's FAU block is rebuilt for each view. */
+static void
+set_view(struct mali_gfx_draw_state *d, uint32_t view)
+{
+   d->view_index = view;
+   d->dirty |= MALI_GFX_DIRTY_PASS | MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU;
+}
+
+static ATTRIBUTE_NOINLINE void
+draw_views(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
+{
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   u_foreach_bit(view, cmd->gfx.render.desc.view_mask) {
+      set_view(d, view);
+      draw(cmd, di);
+   }
+   set_view(d, 0);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
                        uint32_t firstVertex, uint32_t firstInstance)
@@ -1606,7 +1631,10 @@ MALI_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint
       .vertex_offset = (int32_t)firstVertex,
       .first_instance = firstInstance,
    };
-   draw(cmd, &di);
+   if (unlikely(cmd->gfx.render.desc.view_mask))
+      draw_views(cmd, &di);
+   else
+      draw(cmd, &di);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1623,7 +1651,10 @@ MALI_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer, uint32_t indexCount
       .first_instance = firstInstance,
       .indexed = true,
    };
-   draw(cmd, &di);
+   if (unlikely(cmd->gfx.render.desc.view_mask))
+      draw_views(cmd, &di);
+   else
+      draw(cmd, &di);
 }
 
 /*
@@ -1929,6 +1960,26 @@ draw_indirect_call(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
       draw_indirect(cmd, call, i);
 }
 
+static ATTRIBUTE_NOINLINE void
+draw_indirect_views(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
+{
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   u_foreach_bit(view, cmd->gfx.render.desc.view_mask) {
+      set_view(d, view);
+      draw_indirect_call(cmd, call);
+   }
+   set_view(d, 0);
+}
+
+static inline void
+draw_indirect_any(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
+{
+   if (unlikely(cmd->gfx.render.desc.view_mask))
+      draw_indirect_views(cmd, call);
+   else
+      draw_indirect_call(cmd, call);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer buffer,
                                VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
@@ -1940,7 +1991,7 @@ MALI_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer buffer,
       .stride = stride,
       .draws = drawCount,
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1955,7 +2006,7 @@ MALI_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer, VkBuffer bu
       .draws = drawCount,
       .indexed = true,
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1973,7 +2024,7 @@ MALI_PER_ARCH(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer, VkBuffer buff
       .draws = maxDrawCount,
       .count = vk_buffer_address(cbuf, countBufferOffset),
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1992,7 +2043,7 @@ MALI_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer, VkBuff
       .count = vk_buffer_address(cbuf, countBufferOffset),
       .indexed = true,
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 /* vkCmdSetDepthCullMALISX2 (malisx2's own, from vkGetDeviceProcAddr; what

@@ -380,6 +380,7 @@ struct mali_gfx_draw_state {
    int32_t first_vertex;
    uint32_t base_instance;
    uint32_t draw_id;                /* v7, v9: DrawIndex */
+   uint32_t view_index;             /* v7, v9: the view being drawn (multiview) */
    uint64_t blend_descs[8];         /* fs.blend_descs, from the last blend build */
    uint32_t blend_shader_mask;      /* targets blended by a shader, last blend build */
 

@@ -135,7 +135,10 @@ struct mali_graphics_sysvals {
    /* v7, v9: DrawIndex, the draw's index in a multi-draw indirect (0 for
     * a direct draw). */
    uint32_t draw_id;
-   uint32_t _pad_draw_id;
+   /* v7, v9: gl_ViewIndex in every stage of a multiview pipeline. The
+    * job manager draws once per view and sets it (mali_jm_cmd_draw.c,
+    * mali_jm_cmd_draw_v7.c); 0 outside multiview. */
+   uint32_t view_index;
    /* Geometry shaders (mali_gs.c): the draw's libpoly parameter blocks
     * (struct poly_vertex_params, poly_geometry_params, poly_tess_params). */
    struct {

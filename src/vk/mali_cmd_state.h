@@ -504,6 +504,9 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
    sv->vs.first_vertex = d->first_vertex;
    sv->vs.base_instance = d->base_instance;
    sv->draw_id = d->draw_id;
+#if PAN_ARCH < 10
+   sv->view_index = d->view_index;
+#endif
    sv->vs.viewport_pass = d->vp_pass;
    sv->vs.provoking_last =
       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;

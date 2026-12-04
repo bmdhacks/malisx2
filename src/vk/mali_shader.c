@@ -208,20 +208,29 @@ lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       val = load_sysval(b, graphics, bit_size, draw_id);
       break;
 #endif
+#if PAN_ARCH < 10
+   case nir_intrinsic_load_view_index:
+      /* The job manager draws a multiview draw once per view, each time
+       * into its view's layer, and sets the view index as a system value
+       * for every stage (panvk's job-manager path). */
+      if (!ctx->state || !ctx->state->mv || ctx->state->mv->view_mask == 0)
+         val = nir_imm_zero(b, 1, 32);
+      else
+         val = load_sysval(b, graphics, bit_size, view_index);
+      break;
+#endif
 #if PAN_ARCH < 9
    case nir_intrinsic_load_raw_vertex_offset:
       /* gl_VertexIndex = raw vertex id + this (pan_nir_lower_vertex_id). */
       val = load_sysval(b, graphics, bit_size, vs.raw_vertex_offset);
       break;
-   case nir_intrinsic_load_view_index:
    case nir_intrinsic_load_layer_id:
-      /* v7 has no frame argument; panvk draws once per layer and passes the
-       * layer as a sysval. Multiview is refused at compile time and a
-       * layered pass is drawn into layer 0 only (mali_jm_cmd_draw_v7.c),
-       * so both are 0. */
+      /* v7 has no frame argument, and no v7 shader writes a layer: a
+       * layered pass draws into layer 0 only (mali_jm_cmd_draw_v7.c). */
       val = nir_imm_zero(b, 1, 32);
       break;
 #else
+#if PAN_ARCH >= 10
    case nir_intrinsic_load_view_index:
       if (!ctx->state || !ctx->state->mv || ctx->state->mv->view_mask == 0) {
          val = nir_imm_zero(b, 1, 32);
@@ -232,6 +241,7 @@ lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (b->shader->info.stage == MESA_SHADER_VERTEX)
          return false;
       FALLTHROUGH;
+#endif
    case nir_intrinsic_load_layer_id:
       val = nir_extract_u8_imm(b, nir_u2u32(b, nir_load_frame_arg_pan(b)), 0);
       break;
@@ -2844,15 +2854,12 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       if (result != VK_SUCCESS)
          goto fail;
 
+#if PAN_ARCH >= 10
+      /* The v10+ tiler draws a primitive into every view of its view mask
+       * from one vertex shader run that writes a position per view. v7 and
+       * v9 draw once per view instead, with the view index as a system
+       * value. */
       if (inputs.view_mask) {
-#if PAN_ARCH < 10
-         /* The lowering below relies on the v10+ tiler's view mask; v7 and
-          * v9 would need a draw per view (panvk's pre-v10 path), which the
-          * job-manager back half does not do. ARMSX2 has no multiview. */
-         result = vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                            "multiview pipelines are not supported on v" NIR_STRINGIZE(PAN_ARCH));
-         goto fail;
-#endif
          nir_lower_multiview_options mv = {
             .view_mask = inputs.view_mask,
             .allowed_per_view_outputs = ~0,
@@ -2869,6 +2876,7 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
          NIR_PASS(_, nir, nir_lower_global_vars_to_local);
          NIR_PASS(_, nir, nir_split_var_copies);
       }
+#endif
 
 #if PAN_ARCH >= 10
       s->vs.viewport_index = lower_viewport_index_vs(nir);

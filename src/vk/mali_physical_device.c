@@ -923,7 +923,7 @@ non_seamless_cube_for_arch(uint32_t arch)
 static bool
 border_color_swizzle_for_arch(uint32_t arch)
 {
-   return custom_border_color_for_arch(arch) && arch == 7;
+   return custom_border_color_for_arch(arch);
 }
 
 /* VK_EXT_image_2d_view_of_3d (image2DViewOf3D, sampler2DViewOf3D): a 2D

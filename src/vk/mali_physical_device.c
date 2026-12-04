@@ -1797,10 +1797,11 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       /* Vulkan 1.1 */
       .subgroupSize = 16,
       /*
-       * Only what a 1.1 device must have until we have checked which
-       * subgroup operations kraid (Mesa's Bifrost backend on v7) handles.
-       * Not in the vertex stage: the hardware may run vertex invocations
-       * for indices that are never drawn (panvk's reasoning).
+       * v9 to v12: only what a 1.1 device must have, until we have checked
+       * which subgroup operations kraid handles. v7 replaces the size and
+       * the operations below with what Mesa's Bifrost backend lowers.
+       * Not in the vertex stage on any arch: the hardware may run vertex
+       * invocations for indices that are never drawn (panvk's reasoning).
        */
       .subgroupSupportedStages = VK_SHADER_STAGE_FRAGMENT_BIT |
                                  VK_SHADER_STAGE_COMPUTE_BIT,

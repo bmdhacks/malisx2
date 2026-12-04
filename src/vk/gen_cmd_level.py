@@ -13,9 +13,9 @@ Mesa's vk_cmd_enqueue_unless_primary_<Cmd> does that with a load of the
 level, then the device, then command_dispatch_table, then the entry, and an
 indirect call. This file has one thunk per vkCmd* command for each layer
 that can implement it (each arch's prefix, mali_, vk_common_). A thunk loads
-the level and either calls the enqueue function or tail-calls its layer's
-function directly, so a primary pays one load and two branches, both
-direct. mali_cmd_level_dispatch() puts in the device table the thunk of the
+the level and branches to the enqueue function or to its layer's function,
+so a primary pays one load and two branches, both direct (three
+instructions; assembly on aarch64, C elsewhere). mali_cmd_level_dispatch() puts in the device table the thunk of the
 layer that command_dispatch_table resolved each command to. A waist stub
 (--stub-prefix) stays as it is: it records nothing at either level. Any
 other function gets Mesa's wrapper.
@@ -67,11 +67,41 @@ def main():
     w('#include "vk_common_entrypoints.h"')
     w('#include "mali_entrypoints.h"')
     w('#include "mali_cmd_level.h"')
-    w('#include <stddef.h>')
-    w('#include "util/macros.h"\n')
-    w('/* The level of the command buffer a handle names, without the debug')
-    w(' * build\'s object-type check of VK_FROM_HANDLE. */')
-    w('#define LEVEL(cb) (((const struct vk_command_buffer *)(const void *)(cb))->level)\n')
+    w('#include "util/macros.h"')
+    w('#include <assert.h>')
+    w('#include <stddef.h>\n')
+    w('#define STR_(x) #x')
+    w('#define STR(x) STR_(x)\n')
+    w('#if defined(__aarch64__)')
+    w('/* The thunks are assembly: clang does not tail-call a weak function, and')
+    w(' * a thunk that calls and returns costs a frame on every primary call.')
+    w(' * VK_COMMAND_BUFFER_LEVEL_PRIMARY is 0; x16 is free at a call. With')
+    w(' * branch protection a thunk starts with BTI C, as an indirect call')
+    w(' * target. */')
+    w('#define LEVEL_OFFSET 72')
+    w('static_assert(offsetof(struct vk_command_buffer, level) == LEVEL_OFFSET &&')
+    w('                 sizeof(((struct vk_command_buffer *)0)->level) == 4,')
+    w('              "vk_command_buffer::level moved: update LEVEL_OFFSET");')
+    w('static_assert(VK_COMMAND_BUFFER_LEVEL_PRIMARY == 0, "");')
+    w('#if defined(__ARM_FEATURE_BTI_DEFAULT) && __ARM_FEATURE_BTI_DEFAULT')
+    w('#define THUNK_BTI "hint #34\\n"')
+    w('#else')
+    w('#define THUNK_BTI ""')
+    w('#endif')
+    w('#define THUNK(name, target, enqueue)                                              \\')
+    w('   __asm__(".pushsection .text.mali_cmd_level,\\"ax\\",%progbits\\n"                 \\')
+    w('           ".p2align 4\\n"                                                         \\')
+    w('           ".globl " #name "\\n.hidden " #name "\\n.type " #name ", %function\\n"       \\')
+    w('           ".weak " #target "\\n.hidden " #target "\\n"                             \\')
+    w('           #name ":\\n" THUNK_BTI                                                  \\')
+    w('           "ldr w16, [x0, #" STR(LEVEL_OFFSET) "]\\n"                              \\')
+    w('           "cbnz w16, 1f\\n"                                                      \\')
+    w('           "b " #target "\\n"                                                     \\')
+    w('           "1: b " #enqueue "\\n"                                                 \\')
+    w('           ".size " #name ", .-" #name "\\n"                                      \\')
+    w('           ".popsection\\n");                                                     \\')
+    w('   void name(void)')
+    w('#endif\n')
 
     def guarded(e, lines):
         if e.guard:
@@ -83,16 +113,22 @@ def main():
 
     for e in cmds:
         for pre in args.prefixes:
+            name = f'{pre}_lvl_{e.name}'
             guarded(e, [
+                '#if defined(__aarch64__)',
+                f'THUNK({name}, {pre}_{e.name}, vk_cmd_enqueue_{e.name});',
+                '#else',
                 'static VKAPI_ATTR void VKAPI_CALL',
-                f'{pre}_lvl_{e.name}({e.decl_params()})',
+                f'{name}({e.decl_params()})',
                 '{',
-                '   if (unlikely(LEVEL(commandBuffer) != VK_COMMAND_BUFFER_LEVEL_PRIMARY)) {',
+                '   if (unlikely(((const struct vk_command_buffer *)(const void *)commandBuffer)->level !=',
+                '                VK_COMMAND_BUFFER_LEVEL_PRIMARY)) {',
                 f'      vk_cmd_enqueue_{e.name}({e.call_params()});',
                 '      return;',
                 '   }',
                 f'   {pre}_{e.name}({e.call_params()});',
                 '}',
+                '#endif',
                 '',
             ])
 

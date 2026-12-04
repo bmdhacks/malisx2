@@ -1414,7 +1414,10 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
                           cmd->jm.idx_hint.count == di->count;
       cmd->jm.idx_hint.set = false;
       struct mali_v7_idx_last *last = &cmd->jm.idx_last;
-      if (hinted) {
+      if (unlikely(!d->ib.addr)) {
+         /* No index buffer (maintenance6): every index reads as 0, so the
+          * range is vertex 0 alone. */
+      } else if (hinted) {
          /* vkCmdSetIndexRangeMALISX2: the application's range. */
          min = cmd->jm.idx_hint.min;
          max = cmd->jm.idx_hint.max;
@@ -1454,7 +1457,13 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       if (BITSET_TEST(p->vs->fau.used_sysvals,
                       offsetof(struct mali_graphics_sysvals, vs_ref_mask) / MALI_FAU_WORD_SIZE))
          dd.vs_ref_mask = ref_mask(cmd, di, restart, min, dd.vertex_range);
-      dd.indices = d->ib.addr + (uint64_t)di->first_index * d->ib.index_size;
+      if (likely(d->ib.addr)) {
+         dd.indices = d->ib.addr + (uint64_t)di->first_index * d->ib.index_size;
+      } else {
+         dd.indices = mali_jm_zero_indices(cmd, di->count, d->ib.index_size);
+         if (!dd.indices)
+            return;
+      }
    }
    dd.padded_count =
       di->instance_count > 1 ? padded_vertex_count(dd.vertex_range) : dd.vertex_range;

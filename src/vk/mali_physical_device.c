@@ -1097,6 +1097,17 @@ maintenance5_for_arch(uint32_t arch)
    return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
+/* VK_KHR_maintenance6: the runtime's (VkBindMemoryStatus, the *2
+ * descriptor and push constant commands, mali_cmd_state.c), and no index
+ * buffer bound: under nullDescriptor every index reads as 0 (v10 and later
+ * by the index buffer size, the job manager's direct draws from zeros in
+ * command memory; mali_cmd_state.c). Shared by every arch. */
+static bool
+maintenance6_for_arch(uint32_t arch)
+{
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+}
+
 /* VK_KHR_maintenance7: inline commands beside vkCmdExecuteCommands in one
  * pass come with secondary command buffers, which replay into the primary
  * (mali_cmd_level.h); a 32-bit query result is the low 32 bits of the
@@ -1196,6 +1207,7 @@ device_extensions_for_arch(uint32_t arch)
    ext.KHR_shader_expect_assume = expect_assume_for_arch(arch);
    ext.KHR_shader_subgroup_uniform_control_flow = uniform_control_flow_for_arch(arch);
    ext.KHR_maintenance5 = maintenance5_for_arch(arch);
+   ext.KHR_maintenance6 = maintenance6_for_arch(arch);
    ext.KHR_maintenance7 = maintenance7_for_arch(arch);
    ext.KHR_pipeline_executable_properties = executable_properties_for_arch(arch);
    ext.EXT_pipeline_robustness = pipeline_robustness_for_arch(arch);
@@ -1579,6 +1591,7 @@ get_features(struct vk_features *f, uint32_t arch)
    f->shaderExpectAssume = expect_assume_for_arch(arch);
    f->shaderSubgroupUniformControlFlow = uniform_control_flow_for_arch(arch);
    f->maintenance5 = maintenance5_for_arch(arch);
+   f->maintenance6 = maintenance6_for_arch(arch);
    f->maintenance7 = maintenance7_for_arch(arch);
    f->pipelineRobustness = pipeline_robustness_for_arch(arch);
    if (arch == 7) {
@@ -2353,6 +2366,16 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
          props->maxPerStageDescriptorUpdateAfterBindSampledImages +
          props->maxPerStageDescriptorUpdateAfterBindStorageImages +
          props->maxPerStageDescriptorUpdateAfterBindInputAttachments;
+   }
+
+   /* maintenance6: a sampler Y'CbCr conversion takes one descriptor
+    * (mali_formats.c); an uncompressed view of a block-compressed image
+    * with more than one layer is not claimed (not checked on a device);
+    * no fragment shading rate. */
+   if (maintenance6_for_arch(pdev->arch)) {
+      props->blockTexelViewCompatibleMultipleLayers = false;
+      props->maxCombinedImageSamplerDescriptorCount = 1;
+      props->fragmentShadingRateClampCombinerInputs = false;
    }
 
    /* maintenance7: a pipeline layout's dynamic buffers are limited per type

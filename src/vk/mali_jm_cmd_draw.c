@@ -410,7 +410,13 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    uint32_t index_type = MALI_INDEX_TYPE_NONE;
    if (di->indexed) {
       index_type = mali_gfx_index_type(d->ib.index_size);
-      indices = d->ib.addr + (uint64_t)di->first_index * d->ib.index_size;
+      if (likely(d->ib.addr)) {
+         indices = d->ib.addr + (uint64_t)di->first_index * d->ib.index_size;
+      } else {
+         indices = mali_jm_zero_indices(cmd, di->count, d->ib.index_size);
+         if (!indices)
+            return;
+      }
    }
    w[TW_PRIM] = t->prim0 | index_type << 8;   /* Index type, bits 8-10 */
    w[TW_PRIM + 1] = (uint32_t)di->vertex_offset;

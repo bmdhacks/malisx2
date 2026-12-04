@@ -511,6 +511,20 @@ mali_cmd_alloc(struct mali_cmd_buffer *cmd, uint64_t size, uint64_t align)
    return MALI_PER_ARCH(cmd_alloc_slow)(cmd, size, align);
 }
 
+/* count indices of size bytes, all 0, in command memory: what a direct
+ * indexed draw reads with no index buffer bound (maintenance6). 0, with the
+ * command buffer's error set, on failure. */
+static inline uint64_t
+mali_jm_zero_indices(struct mali_cmd_buffer *cmd, uint32_t count, uint32_t size)
+{
+   const uint64_t bytes = (uint64_t)count * size;
+   const struct mali_ptr p = mali_cmd_alloc(cmd, bytes, 4);
+   if (!p.cpu)
+      return 0;
+   memset(p.cpu, 0, bytes);
+   return p.gpu;
+}
+
 /* vkCmdBindPipeline, and the pipeline ops' bind (mali_cmd_state.c). */
 void MALI_PER_ARCH(cmd_bind_pipeline)(struct mali_cmd_buffer *cmd, struct vk_pipeline *pipeline);
 

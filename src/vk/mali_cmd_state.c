@@ -166,7 +166,14 @@ MALI_PER_ARCH(CmdBindIndexBuffer2KHR)(VkCommandBuffer commandBuffer, VkBuffer bu
       d->ib.addr = vk_buffer_address(buf, offset);
       d->ib.size = (uint32_t)MIN2(vk_buffer_range(buf, offset, size), UINT32_MAX);
    } else {
-      d->ib.addr = 0;
+      /* No index buffer (maintenance6): every index reads as 0 under
+       * nullDescriptor; without it only empty draws are valid. v10 and
+       * later read indices against INDEX_BUFFER_SIZE, and 0 bytes reads
+       * zeros from any address that is not 0 (as panvk). The job manager
+       * has no index buffer size: its direct draws point at zeros in
+       * command memory (mali_jm_zero_indices), and address 0 marks the
+       * case. */
+      d->ib.addr = PAN_ARCH >= 10 ? 0x1000 : 0;
       d->ib.size = 0;
    }
 #if PAN_ARCH < 9

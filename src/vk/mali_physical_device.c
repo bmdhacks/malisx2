@@ -884,18 +884,61 @@ arm_wsi_layer_loaded(void)
 #endif
 
 /*
- * Sampler features the hardware's Sampler descriptor already has: custom
- * border colours (Mesa's runtime gives the colour, mali_sampler.c packs it as
- * it packs the standard ones) and a seamless-cube bit to clear (the
- * mirrored-clamp-to-edge wrap mode: mirror_clamp_for_arch). Checked with the
- * CTS on the G31 and G52.
- * customBorderColorWithoutFormat holds because v7_afbc_format (mali_image.c)
- * makes only R8, RG8 and RGBA8 AFBC: a BGR-order AFBC image on v7 would need
- * the border colour's red and blue swapped per format, as panvk does
- * (panvk_afbc_reswizzle_border_color), and would end it.
+ * VK_EXT_custom_border_color (customBorderColors,
+ * customBorderColorWithoutFormat, maxCustomBorderColorSamplers): the
+ * Sampler descriptor holds the border colour itself, four 32-bit words of
+ * the same layout on every arch (genxml v7.xml to v12.xml). Mesa's runtime
+ * gives the colour and mali_sampler.c packs it as it packs the standard
+ * ones, so a custom colour costs nothing at bind or draw. Checked with the
+ * CTS on the G31 and G52 (v7).
+ * customBorderColorWithoutFormat holds on v7 because v7_afbc_format
+ * (mali_image.c) makes only R8, RG8 and RGBA8 AFBC: a BGR-order AFBC image
+ * on v7 would need the border colour's red and blue swapped per format, as
+ * panvk does (panvk_afbc_reswizzle_border_color), and would end it.
  */
 static bool
-sampler_features_for_arch(uint32_t arch)
+custom_border_color_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_EXT_non_seamless_cube_map (nonSeamlessCubeMap): the Sampler's
+ * Seamless Cube Map bit, cleared for a sampler created with
+ * VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT (mali_sampler.c), at the
+ * same place on every arch. Checked with the CTS on the G31 and G52 (v7). */
+static bool
+non_seamless_cube_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_EXT_border_color_swizzle (borderColorSwizzle,
+ * borderColorSwizzleFromImage): the texture unit applies the Texture
+ * descriptor's swizzle, the view's component mapping (mali_image_view.c), to
+ * the border colour as it does to texels, so the sampler needs no mapping of
+ * its own. The extension requires VK_EXT_custom_border_color. */
+static bool
+border_color_swizzle_for_arch(uint32_t arch)
+{
+   return custom_border_color_for_arch(arch) && arch == 7;
+}
+
+/* VK_EXT_image_2d_view_of_3d (image2DViewOf3D, sampler2DViewOf3D): a 2D
+ * view of a 3D image points its plane at the Z slice the view's base layer
+ * names (emit_surface on v7, emit_plane on v9 and later, mali_image_view.c),
+ * sampled or storage. */
+static bool
+image_2d_view_of_3d_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_EXT_4444_formats (formatA4R4G4B4, formatA4B4G4R4): Mesa's format
+ * table of every arch has A4R4G4B4 and A4B4G4R4 as RGBA4 with an ARGB or
+ * ABGR component order, sampled and rendered (pan_format.c), and
+ * mali_format_table.c reports their features from it. */
+static bool
+formats_4444_for_arch(uint32_t arch)
 {
    return arch == 7;
 }
@@ -1204,8 +1247,8 @@ device_extensions_for_arch(uint32_t arch)
 
    ext.KHR_buffer_device_address = bda_for_arch(arch);
    ext.KHR_uniform_buffer_standard_layout = ubo_std_layout_for_arch(arch);
-   ext.EXT_custom_border_color = sampler_features_for_arch(arch);
-   ext.EXT_non_seamless_cube_map = sampler_features_for_arch(arch);
+   ext.EXT_custom_border_color = custom_border_color_for_arch(arch);
+   ext.EXT_non_seamless_cube_map = non_seamless_cube_for_arch(arch);
    ext.KHR_sampler_mirror_clamp_to_edge = mirror_clamp_for_arch(arch);
    ext.KHR_shader_draw_parameters = draw_parameters_for_arch(arch);
    ext.KHR_index_type_uint8 = index_uint8_for_arch(arch);
@@ -1236,12 +1279,9 @@ device_extensions_for_arch(uint32_t arch)
    ext.KHR_maintenance5 = maintenance5_for_arch(arch);
    ext.KHR_pipeline_executable_properties = executable_properties_for_arch(arch);
    ext.EXT_pipeline_robustness = pipeline_robustness_for_arch(arch);
-   /* v7: the sampler's border color goes through the texture's swizzle in
-    * hardware; a 2D view of a 3D image picks one Z slice; A4R4G4B4 and
-    * A4B4G4R4 are in the v7 format table. */
-   ext.EXT_border_color_swizzle = arch == 7;
-   ext.EXT_image_2d_view_of_3d = arch == 7;
-   ext.EXT_4444_formats = arch == 7;
+   ext.EXT_border_color_swizzle = border_color_swizzle_for_arch(arch);
+   ext.EXT_image_2d_view_of_3d = image_2d_view_of_3d_for_arch(arch);
+   ext.EXT_4444_formats = formats_4444_for_arch(arch);
    ext.EXT_extended_dynamic_state3 = eds3_for_arch(arch);
    ext.EXT_depth_clip_enable = depth_clip_for_arch(arch);
    /* v7: CPU copies through the image memory's mapping (mali_host_copy.c). */
@@ -1605,11 +1645,15 @@ get_features(struct vk_features *f, uint32_t arch)
    f->shaderSubgroupUniformControlFlow = uniform_control_flow_for_arch(arch);
    f->maintenance5 = maintenance5_for_arch(arch);
    f->pipelineRobustness = pipeline_robustness_for_arch(arch);
-   if (arch == 7) {
+   if (border_color_swizzle_for_arch(arch)) {
       f->borderColorSwizzle = true;
       f->borderColorSwizzleFromImage = true;
+   }
+   if (image_2d_view_of_3d_for_arch(arch)) {
       f->image2DViewOf3D = true;
       f->sampler2DViewOf3D = true;
+   }
+   if (formats_4444_for_arch(arch)) {
       f->formatA4R4G4B4 = true;
       f->formatA4B4G4R4 = true;
    }
@@ -1639,11 +1683,11 @@ get_features(struct vk_features *f, uint32_t arch)
       f->vulkanMemoryModel = true;
       f->vulkanMemoryModelDeviceScope = true;
    }
-   if (sampler_features_for_arch(arch)) {
+   if (custom_border_color_for_arch(arch)) {
       f->customBorderColors = true;
       f->customBorderColorWithoutFormat = true;
-      f->nonSeamlessCubeMap = true;
    }
+   f->nonSeamlessCubeMap = non_seamless_cube_for_arch(arch);
    f->samplerMirrorClampToEdge = mirror_clamp_for_arch(arch);
    f->nullDescriptor = null_descriptor_for_arch(arch);
    if (csf_ext_for_arch(arch)) {
@@ -2082,8 +2126,8 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .dynamicRenderingLocalReadDepthStencilAttachments = true,
       .dynamicRenderingLocalReadMultisampledAttachments = false,
    };
-   /* VK_EXT_custom_border_color (sampler_features_for_arch). */
-   if (sampler_features_for_arch(pdev->arch))
+   /* VK_EXT_custom_border_color (custom_border_color_for_arch). */
+   if (custom_border_color_for_arch(pdev->arch))
       props->maxCustomBorderColorSamplers = 4000;
 
    /* VK_EXT_inline_uniform_block (iub_for_arch): modest limits, above

@@ -1035,7 +1035,7 @@ mirror_clamp_for_arch(uint32_t arch)
 static bool
 subgroup_ops_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* Logic ops run in the blend shader (mali_blend.c): v7 and the

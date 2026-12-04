@@ -1055,6 +1055,51 @@ logic_op_for_arch(uint32_t arch)
    return arch == 7 || arch == 9 || csf_ext_for_arch(arch);
 }
 
+/* VK_KHR_shader_draw_parameters (shaderDrawParameters): BaseVertex and
+ * BaseInstance are system values on every arch (mali_shader.c). DrawIndex
+ * is a system value the draw sets on the job manager (v7, v9: draw_id, the
+ * index in a multi-draw indirect, which gives each such draw its own vertex
+ * FAU block when the shader reads it), and the register RUN_IDVS names on
+ * the command-stream frontend, which an indirect draw's loop counts
+ * (mali_cmd_draw_indirect.c). */
+static bool
+draw_parameters_for_arch(uint32_t arch)
+{
+   return arch == 7 || csf_ext_for_arch(arch);
+}
+
+/* VK_KHR_index_type_uint8, VK_EXT_index_type_uint8 (indexTypeUint8): v7's
+ * index scan reads 8-bit indices; on every arch the job takes the 8-bit
+ * index type (mali_gfx_index_type), the indirect draws' patch job and
+ * stream scale firstIndex by the index size, and libpoly's input assembly
+ * and the polygon-mode-line pass read 8-bit indices. */
+static bool
+index_uint8_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* VK_EXT_primitive_topology_list_restart (primitiveTopologyListRestart):
+ * the Primitive word's restart bit follows primitiveRestartEnable for every
+ * topology (mali_pipeline_state.c), and the tiler restarts a list on the
+ * restart index as it does a strip. v7's index scan leaves restart indices
+ * out of the vertex range for lists too. Patch lists: no. */
+static bool
+list_restart_for_arch(uint32_t arch)
+{
+   return arch == 7;
+}
+
+/* Wide lines: the line width is the draw's Primitive Size, an fp32 on
+ * every arch. v7 reports the range its blob reports; v9 and later take
+ * panvk's (MALI_MAX_LINE_WIDTH), and the draw clamps a wider width to it
+ * (mali_jm_cmd_draw.c on v9, mali_cmd_draw.h on v10 and later). */
+static bool
+wide_lines_for_arch(uint32_t arch)
+{
+   return arch == 7 || csf_ext_for_arch(arch);
+}
+
 /* VK_KHR_shader_float_controls2: the SPIR-V parser turns each
  * FPFastMathMode into the NIR instruction's float controls, which the NIR
  * optimisations honour before kraid or the Bifrost backend sees the code.
@@ -1165,12 +1210,10 @@ device_extensions_for_arch(uint32_t arch)
    ext.EXT_custom_border_color = sampler_features_for_arch(arch);
    ext.EXT_non_seamless_cube_map = sampler_features_for_arch(arch);
    ext.KHR_sampler_mirror_clamp_to_edge = mirror_clamp_for_arch(arch);
-   /* v7: DrawIndex is a system value the draw sets (draw_id); 8-bit indices
-    * and list restart are the index scan's and the tiler's. */
-   ext.KHR_shader_draw_parameters = arch == 7;
-   ext.KHR_index_type_uint8 = arch == 7;
-   ext.EXT_index_type_uint8 = arch == 7;
-   ext.EXT_primitive_topology_list_restart = arch == 7;
+   ext.KHR_shader_draw_parameters = draw_parameters_for_arch(arch);
+   ext.KHR_index_type_uint8 = index_uint8_for_arch(arch);
+   ext.EXT_index_type_uint8 = index_uint8_for_arch(arch);
+   ext.EXT_primitive_topology_list_restart = list_restart_for_arch(arch);
 #ifndef __ANDROID__
    /* For Arm's older WSI layer only (arm_wsi_layer_loaded). */
    ext.KHR_sampler_ycbcr_conversion = arm_wsi_layer_loaded();
@@ -1394,10 +1437,7 @@ get_features(struct vk_features *f, uint32_t arch)
        * indirect one is drawn filled). */
       .fillModeNonSolid = csf_ext_for_arch(arch),
       .depthBounds = false,
-      /* v7's primitive size is an fp32 (fixed_sized); on the command-stream
-       * frontend the line width reaches the tiler as PRIMITIVE_SIZE on every
-       * draw (mali_cmd_draw.h), with panvk's range. */
-      .wideLines = arch == 7 || csf_ext_for_arch(arch),
+      .wideLines = wide_lines_for_arch(arch),
       .largePoints = true,
       .alphaToOne = false,
       /* One pass per viewport for a pipeline that writes
@@ -1451,11 +1491,7 @@ get_features(struct vk_features *f, uint32_t arch)
       /* Vulkan 1.1: multiview is required of a 1.1 device. */
       .multiview = true,
 
-      /* Vulkan 1.1, on the command-stream frontend. BaseVertex and
-       * BaseInstance are system values on every arch (mali_shader.c); the
-       * draw ID is the register RUN_IDVS names, which an indirect draw's
-       * loop counts (mali_cmd_draw_indirect.c). */
-      .shaderDrawParameters = csf_ext_for_arch(arch),
+      .shaderDrawParameters = draw_parameters_for_arch(arch),
       .variablePointers = variable_pointers_for_arch(arch),
       .variablePointersStorageBuffer = variable_pointers_for_arch(arch),
       .scalarBlockLayout = scalar_layout_for_arch(arch),
@@ -1620,11 +1656,8 @@ get_features(struct vk_features *f, uint32_t arch)
       f->shaderOutputViewportIndex = true;
       f->shaderOutputLayer = true;
    }
-   if (arch == 7) {
-      f->shaderDrawParameters = true;
-      f->indexTypeUint8 = true;
-      f->primitiveTopologyListRestart = true;
-   }
+   f->indexTypeUint8 = index_uint8_for_arch(arch);
+   f->primitiveTopologyListRestart = list_restart_for_arch(arch);
 }
 
 /* The sample counts we report. Rendering is single-sampled (mali_fb.c) and
@@ -1912,9 +1945,13 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .maxCombinedClipAndCullDistances = 0,
       .discreteQueuePriorities = 2,
       .pointSizeRange = { 1.0f, 1024.0f },
-      .lineWidthRange = { 1.0f, pdev->arch == 7 ? 255.0f : 1.0f },
+      .lineWidthRange = { 1.0f, !wide_lines_for_arch(pdev->arch) ? 1.0f
+                                : pdev->arch == 7                  ? 255.0f
+                                                                   : MALI_MAX_LINE_WIDTH },
       .pointSizeGranularity = 0.0625f,
-      .lineWidthGranularity = pdev->arch == 7 ? 0.0625f : 0.0f,
+      .lineWidthGranularity = !wide_lines_for_arch(pdev->arch) ? 0.0f
+                              : pdev->arch == 7                  ? 0.0625f
+                                                                 : 1.0f / 128.0f,
       .strictLines = true,
       .standardSampleLocations = true,
       .optimalBufferCopyOffsetAlignment = 64,
@@ -2238,8 +2275,6 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
 #endif
       props->maxCombinedClipAndCullDistances = MALI_V11_MAX_CLIP_DISTANCES;
 
-      props->lineWidthRange[1] = MALI_MAX_LINE_WIDTH;
-      props->lineWidthGranularity = 1.0f / 128.0f;
    }
    if (valhall_float_controls_for_arch(p->arch_major)) {
       /* VK_KHR_shader_float_controls: panvk's values for v9 and later.

@@ -1135,7 +1135,7 @@ eds3_for_arch(uint32_t arch)
 static bool
 depth_clip_for_arch(uint32_t arch)
 {
-   return arch == 7;
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 static struct vk_device_extension_table

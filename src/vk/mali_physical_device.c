@@ -1031,6 +1031,8 @@ device_extensions_for_arch(uint32_t arch)
     * bake's vk_rasterization_state_depth_clip_enable. */
    ext.EXT_extended_dynamic_state3 = arch == 7;
    ext.EXT_depth_clip_enable = arch == 7;
+   /* v7: CPU copies through the image memory's mapping (mali_host_copy.c). */
+   ext.EXT_host_image_copy = arch == 7;
    ext.KHR_shader_terminate_invocation = vk13_shader_features_for_arch(arch);
    ext.KHR_zero_initialize_workgroup_memory = vk13_shader_features_for_arch(arch);
    ext.EXT_image_robustness = vk13_shader_features_for_arch(arch);
@@ -1415,6 +1417,7 @@ get_features(struct vk_features *f, uint32_t arch)
       f->extendedDynamicState3LineRasterizationMode = true;
    }
    f->pipelineExecutableInfo = arch == 7;
+   f->hostImageCopy = arch == 7;
    if (subgroup_size_control_for_arch(arch)) {
       f->subgroupSizeControl = true;
       f->computeFullSubgroups = true;
@@ -1911,6 +1914,36 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
    }
 
+   /* VK_EXT_host_image_copy (v7): layouts are not tracked, so every one;
+    * the memory types of an image do not depend on HOST_TRANSFER. */
+   if (pdev->arch == 7) {
+      static const VkImageLayout host_copy_layouts[] = {
+         VK_IMAGE_LAYOUT_GENERAL,
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         VK_IMAGE_LAYOUT_PREINITIALIZED,
+         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+         VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR,
+      };
+      props->pCopySrcLayouts = (VkImageLayout *)host_copy_layouts;
+      props->copySrcLayoutCount = ARRAY_SIZE(host_copy_layouts);
+      props->pCopyDstLayouts = (VkImageLayout *)host_copy_layouts;
+      props->copyDstLayoutCount = ARRAY_SIZE(host_copy_layouts);
+      props->identicalMemoryTypeRequirements = true;
+   }
+
    /* VK_EXT_subgroup_size_control (subgroup_size_control_for_arch). */
    if (subgroup_size_control_for_arch(pdev->arch)) {
       props->minSubgroupSize = props->subgroupSize;
@@ -2139,6 +2172,8 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    props->deviceUUID[4] = 1;
    /* driverUUID: a hash of driverInfo, so never the blob's. */
    hash_uuid(props->driverUUID, driver_info, strlen(driver_info) + 1);
+   /* VK_EXT_host_image_copy: the image layouts follow this build's rules. */
+   memcpy(props->optimalTilingLayoutUUID, props->driverUUID, VK_UUID_SIZE);
    if (p->arch_major == 7)
       pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V7,
                           sizeof(MALI_SHADER_CACHE_ID_V7), p->gpu_id);

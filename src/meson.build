@@ -184,6 +184,8 @@ malisx2_vk = static_library(
   # systems: the gralloc and swapchain-image side of mali_wsi.c that does
   # not depend on the arch, mali_android.c only on Android.
   files('vk/mali_sync_file.c', 'vk/mali_wsi.c'),
+  # VK_EXT_host_image_copy.
+  files('vk/mali_host_copy.c'),
   with_platform_android ? files('vk/mali_android.c') : files('vk/mali_wsi_linux.c', 'vk/mali_wsi_fbdev.c'),
   # The measurement layer's configuration, output and CPU profile
   # (MALISX2_MEASURE); the recording side is per back half.
@@ -195,7 +197,7 @@ malisx2_vk = static_library(
                          include_directories('measurement')],
   c_args : _vk_c_args,
   dependencies : [idep_vulkan_lite_runtime_headers, idep_vulkan_util_headers,
-                  idep_mesautil, idep_nir_headers, idep_mali_compiler] +
+                  idep_mesautil, idep_nir_headers, idep_mali_compiler, idep_pan_tiling] +
                  (with_platform_android ? [] : [idep_vulkan_wsi_headers]),
   gnu_symbol_visibility : 'hidden',
 )
@@ -347,7 +349,7 @@ idep_mali_vk = declare_dependency(
   include_directories : [inc_malisx2, include_directories('vk'),
                          include_directories('measurement')],
   dependencies : [idep_vulkan_runtime, idep_vulkan_util, idep_mesautil,
-                  idep_mali_compiler, idep_pan_packers] +
+                  idep_mali_compiler, idep_pan_packers, idep_pan_tiling] +
                  (with_platform_android ? [] : [idep_vulkan_wsi, dep_gbm]),
 )
 malisx2_waist = _waist_variants[get_option('measurement').to_string()]

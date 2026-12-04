@@ -606,6 +606,13 @@ mali_GetImageSubresourceLayout2(VkDevice _device, VkImage _image,
       .arrayPitch = pl->array_stride,
       .depthPitch = s->surface_stride,
    };
+
+   /* VK_EXT_host_image_copy: what a MEMCPY copy of the subresource moves
+    * (mali_host_copy.c). */
+   VkSubresourceHostMemcpySize *memcpy_size =
+      vk_find_struct(pLayout->pNext, SUBRESOURCE_HOST_MEMCPY_SIZE);
+   if (memcpy_size)
+      memcpy_size->size = s->size;
 }
 
 /* maintenance5: the layout of an image not created yet, from a

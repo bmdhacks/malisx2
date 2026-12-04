@@ -135,6 +135,13 @@ mali_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkForma
          p3->linearTilingFeatures = features2(format, linear);
          p3->optimalTilingFeatures = features2(format, optimal);
          p3->bufferFeatures = features2(format, buffer);
+         /* VK_EXT_host_image_copy (v7): any image format (mali_host_copy.c). */
+         if (pdev->vk.supported_features.hostImageCopy) {
+            if (p3->linearTilingFeatures)
+               p3->linearTilingFeatures |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+            if (p3->optimalTilingFeatures)
+               p3->optimalTilingFeatures |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+         }
          break;
       }
       case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT: {
@@ -214,6 +221,9 @@ image_format_properties(const struct mali_physical_device *pdev,
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
    if (!feat)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+       !pdev->vk.supported_features.hostImageCopy)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    const struct vk_properties *lim = &pdev->vk.properties;
@@ -355,6 +365,22 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID: {
          VkAndroidHardwareBufferUsageANDROID *u = ext;
          u->androidHardwareBufferUsage = ahb_usage;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY: {
+         /* HOST_TRANSFER keeps an image out of AFBC (mali_image.c), so an
+          * attachment that could have been AFBC is slower to render and laid
+          * out differently. Never identical for depth/stencil: the D24
+          * padding byte is undefined and GPU copies leave it differently. */
+         VkHostImageCopyDevicePerformanceQuery *q = ext;
+         const bool could_afbc =
+            pdev->afbc && pInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+            pInfo->type == VK_IMAGE_TYPE_2D &&
+            (pInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+         q->optimalDeviceAccess = !could_afbc;
+         q->identicalMemoryLayout =
+            !could_afbc && !vk_format_is_depth_or_stencil(pInfo->format);
          break;
       }
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {

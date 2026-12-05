@@ -760,6 +760,18 @@ attachment_read(const struct mali_shader *fs, uint8_t att)
    return fs->fs.input_attachment_read & bit;
 }
 
+/* The fragment shader reads the stored depth for the depth bounds test
+ * (mali_shader.c, "Depth bounds"): it has the test and the test is on. As
+ * for a depth input attachment, the depth/stencil update is then late, and
+ * the draw's own primitives stay in order, since each reads what the
+ * earlier ones left. */
+static bool
+depth_bounds_read(const struct mali_gfx_pack_input *in)
+{
+   return in->fs && in->fs->fs.depth_bounds && has_depth(in->rp) &&
+          in->dyn->ds.depth.bounds_test.enable;
+}
+
 static enum mali_draw_mode
 draw_mode(enum mesa_prim prim)
 {
@@ -908,7 +920,8 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
             bool zs_read = attachment_read(fs, dyn->ial.depth_att) ||
                            attachment_read(fs, dyn->ial.stencil_att) ||
                            (dyn->rasterization_order_access &
-                            (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+                            (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ||
+                           depth_bounds_read(in);
             /* Rasterization-order access orders a shader's reads of the
              * colour attachments; one that reads none has nothing to order
              * and may be killed as usual (as on v7, pack_rsd). */
@@ -1000,7 +1013,8 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
              dyn->ds.depth.compare_op == VK_COMPARE_OP_GREATER_OR_EQUAL) &&
             !dyn->ds.stencil.test_enable && !oq && !out->any_dest_read &&
             !(out->rt_read & out->rt_written) &&
-            !(dyn->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT);
+            !(dyn->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT) &&
+            !depth_bounds_read(in);
 #endif
          cfg.scissor_to_bounding_box = true;
 #if PAN_ARCH >= 11
@@ -1030,7 +1044,8 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
       cfg.write_mask = out->rt_written;
 #if PAN_ARCH >= 11
       if (fs) {
-         cfg.no_shader_depth_read = !attachment_read(fs, dyn->ial.depth_att);
+         cfg.no_shader_depth_read =
+            !attachment_read(fs, dyn->ial.depth_att) && !depth_bounds_read(in);
          cfg.no_shader_stencil_read = !attachment_read(fs, dyn->ial.stencil_att);
       }
 #endif
@@ -1134,7 +1149,8 @@ rsd_earlyzs(const struct mali_gfx_pack_input *in, bool oq)
    const bool zs_read = attachment_read(fs, dyn->ial.depth_att) ||
                         attachment_read(fs, dyn->ial.stencil_att) ||
                         (dyn->rasterization_order_access &
-                         (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+                         (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ||
+                        depth_bounds_read(in);
    return earlyzs_get(&fs->info, writes_zs || oq, dyn->ms.alpha_to_coverage_enable,
                       zs_test_always_passes(in), zs_read ? ZS_READ : ZS_NOT_READ);
 }

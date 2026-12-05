@@ -1429,6 +1429,17 @@ mali_gfx_update_dirty(struct mali_cmd_buffer *cmd, const struct mali_draw_info *
             MALI_PER_ARCH(gfx_pack_state)(&in, &d->dyn_baked);
          }
          dbk = &d->dyn_baked;
+         /* The depth bounds the fragment shader tests (mali_shader.c,
+          * "Depth bounds"), whenever its FAU block is built again: on a new
+          * pipeline, pass or dynamic state. -inf and +inf when the test is
+          * off or the pass has no depth attachment, so the shader reads no
+          * tile. Only a pipeline with the test, which is dynamic, gets
+          * here. */
+         if (bd->depth_bounds && (d->dirty & MALI_GFX_DIRTY_FS_FAU)) {
+            const bool on = dyn->ds.depth.bounds_test.enable && r->desc.z.image;
+            d->sysvals.depth_bounds.min = on ? dyn->ds.depth.bounds_test.min : -INFINITY;
+            d->sysvals.depth_bounds.max = on ? dyn->ds.depth.bounds_test.max : INFINITY;
+         }
       }
    }
 

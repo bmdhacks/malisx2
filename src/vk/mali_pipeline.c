@@ -21,7 +21,8 @@
  *   fragment = BLAKE3("fs", stage, layout, vertex stage, the state the
  *              fragment lowering reads)
  *   compute  = BLAKE3("cs", stage, layout)
- * and for the fragment shader that only clips (clip_fs_compile),
+ * and for the fragment shader that only clips or tests depth bounds
+ * (clip_fs_compile),
  *   BLAKE3("mali-v7-clip-fs", "mali-v9-clip-fs" or "mali-v11-clip-fs", the
  *          vertex shader's varying layout, the state the fragment lowering
  *          reads)
@@ -793,6 +794,9 @@ baked_words_use_dynamic_state(const BITSET_WORD *dynamic)
       MESA_VK_DYNAMIC_VP_SCISSORS,
       MESA_VK_DYNAMIC_RS_LINE_WIDTH,
       MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS,
+      /* The depth bounds reach the fragment shader as a system value
+       * (mali_cmd_state.h mali_gfx_update_dirty). */
+      MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_BOUNDS,
       /* The runtime marks advanced blending dynamic when the feature is
        * off (always, here); nothing reads it. */
       MESA_VK_DYNAMIC_CB_BLEND_ADVANCED,
@@ -821,6 +825,19 @@ hash_fs_state(struct mesa_blake3 *ctx, const struct mali_device *dev,
    _mesa_blake3_update(ctx, &a2c, sizeof(a2c));
    _mesa_blake3_update(ctx, &roa, sizeof(roa));
    _mesa_blake3_update(ctx, &dual_src, sizeof(dual_src));
+   /* The depth bounds test (mali_shader.c): whether the shader has it,
+    * the sample count it tests (0 when dynamic) and, for v7's tile read,
+    * the depth format. Hashed only for a shader that has it, so every
+    * other key stays as it was. */
+   if (MALI_PER_ARCH(shader_fs_depth_bounds)(state)) {
+      const uint32_t db[3] = {
+         1,
+         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ? 0
+         : state->ms ? state->ms->rasterization_samples : 1,
+         state->rp->depth_attachment_format,
+      };
+      _mesa_blake3_update(ctx, db, sizeof(db));
+   }
    if (state->ial)
       _mesa_blake3_update(ctx, state->ial, sizeof(*state->ial));
    if (state->cal)
@@ -929,6 +946,7 @@ fill_bind(struct mali_device *dev, struct mali_graphics_pipeline *p)
               (bd->pv_need == MALI_PV_FIRST  ? MALI_GFX_SLOW_FLAT_FIRST
                : bd->pv_need == MALI_PV_LAST ? MALI_GFX_SLOW_FLAT_LAST
                                              : 0);
+   bd->depth_bounds = p->fs && p->fs->fs.depth_bounds;
    bd->vs_sets = stage_sets(p->vs);
    bd->vs_first_vertex =
       BITSET_TEST(p->vs->fau.used_sysvals,
@@ -1035,6 +1053,10 @@ fill_bind(struct mali_device *dev, struct mali_graphics_pipeline *p)
  * takes it as the pipeline's fragment shader on every arch: on v9 and
  * later its Draw descriptor flags and the vertex packet's varying part
  * follow from it (pack_flags, fill_bind) as for one the application gave.
+ *
+ * The depth bounds test is in the fragment shader too (mali_shader.c,
+ * "Depth bounds"): a pipeline with the test and no fragment shader gets
+ * the same empty one, to which the compile adds the test.
  */
 static bool
 vs_writes_clip_distances(const struct mali_shader *vs)
@@ -1130,7 +1152,8 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    struct stage *vs = NULL, *fs = NULL, *gs = NULL, *tcs = NULL, *tes = NULL;
    struct mali_gs_shaders *gs_shaders = NULL;
    struct mali_tess_shaders *tess_shaders = NULL;
-   /* The fragment shader that only clips (clip_fs_compile), if needed. */
+   /* The fragment shader that only clips or tests depth bounds
+    * (clip_fs_compile), if needed. */
    struct stage clip = {0};
    uint32_t stage_count = 0;
    VkResult result;
@@ -1380,7 +1403,8 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    /* The vertex shader multiplies by W every varying the compiled fragment
     * shader divides by W. */
    assert(!fs || !(fs->shader->info.varyings.noperspective & ~vs->noperspective));
-   if (!fs && vs_writes_clip_distances(vs->shader)) {
+   if (!fs && (vs_writes_clip_distances(vs->shader) ||
+               MALI_PER_ARCH(shader_fs_depth_bounds)(&state))) {
       clip_fs_key(dev, &state, vs->shader, clip.key);
       if (!stage_lookup(dev, cache, &clip)) {
          if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
@@ -1449,7 +1473,11 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    if (state.rp)
       p->rp = *state.rp;
 
-   p->baked.uses_dynamic_state = baked_words_use_dynamic_state(state.dynamic);
+   /* A pipeline with the depth bounds test takes its words from the
+    * command buffer's state, with the bounds the draw gives its fragment
+    * shader (mali_cmd_state.h mali_gfx_update_dirty). */
+   p->baked.uses_dynamic_state = baked_words_use_dynamic_state(state.dynamic) ||
+                                 (p->fs && p->fs->fs.depth_bounds);
    const struct mali_gfx_pack_input pack = {
       .dyn = &p->state,
       .rp = &p->rp,

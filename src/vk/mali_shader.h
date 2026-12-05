@@ -638,11 +638,13 @@ MALI_PER_ARCH_DECL(bool, shader_fs_keeps_dual_source,
                    (const struct mali_device *dev,
                     const struct vk_graphics_pipeline_state *state));
 
-/* The fragment shader does the depth bounds test: the pipeline has a depth
- * attachment and enables the test, statically or dynamically
- * (mali_shader.c, "Depth bounds"). Part of the shader's cache key. */
+/* The fragment shader does the depth bounds test: depthBounds is enabled,
+ * and the pipeline has a depth attachment and enables the test, statically
+ * or dynamically (mali_shader.c, "Depth bounds"). Part of the shader's
+ * cache key. */
 MALI_PER_ARCH_DECL(bool, shader_fs_depth_bounds,
-                   (const struct vk_graphics_pipeline_state *state));
+                   (const struct mali_device *dev,
+                    const struct vk_graphics_pipeline_state *state));
 
 /* The generic lowering that depends only on the shader and the GPU
  * (panvk_preprocess_nir); run on the NIR from vtn before

@@ -354,7 +354,7 @@ copy_job(void *restrict dst, const void *restrict src)
 }
 
 /* The template as the next job of chain c. */
-static bool
+static ALWAYS_INLINE bool
 emit_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c)
 {
    struct mali_jm_draw_tmpl *t = &cmd->jm.draw;
@@ -386,7 +386,7 @@ emit_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c)
    return true;
 }
 
-static void draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di);
+static ATTRIBUTE_NOINLINE void draw_slow(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di);
 
 /* An indexed draw whose indices run past the end of the bound index buffer
  * range, with robust vertex input (robustBufferAccess or the pipeline's
@@ -403,10 +403,16 @@ draw_clamped(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       return;
    struct mali_draw_info c = *di;
    c.count = (uint32_t)((d->ib.size - first) / d->ib.index_size);
-   draw(cmd, &c);
+   draw_slow(cmd, &c);
 }
 
-static void
+/* Inlined, with emit_job, into vkCmdDraw, vkCmdDrawIndexed and draw_slow,
+ * which the rare paths (draw_views, draw_clamped) call. Left to itself GCC
+ * kept one copy of draw out of line for its four callers, and a direct
+ * draw paid about 15 instructions for the call and the spills around it.
+ * With draw inlined alone, emit_job went out of line and an indexed draw
+ * paid 12 more. */
+static ALWAYS_INLINE void
 draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 {
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
@@ -462,6 +468,12 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    r->verts += (uint64_t)di->count * di->instance_count;
 #endif
    cmd->draws++;
+}
+
+static ATTRIBUTE_NOINLINE void
+draw_slow(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
+{
+   draw(cmd, di);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -673,7 +685,7 @@ draw_views(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
    u_foreach_bit(view, cmd->gfx.render.desc.view_mask) {
       set_view(d, view);
-      draw(cmd, di);
+      draw_slow(cmd, di);
    }
    set_view(d, 0);
 }

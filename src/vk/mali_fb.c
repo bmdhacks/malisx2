@@ -330,13 +330,13 @@ pass_samples(const struct mali_render_desc *desc)
 /*
  * The pass's bounding box (the render area inside the framebuffer, grown
  * to AFBC superblocks when an AFBC target is stored) and which targets the
- * frame shaders preload. desc is r->desc or what it was copied from (the
- * targets written are r->desc's); reads the tile size. True when some
+ * frame shaders preload, from r->desc and the tile size. True when some
  * target is preloaded.
  */
 static ALWAYS_INLINE bool
-fb_bounds(struct mali_render_state *r, const struct mali_render_desc *desc)
+fb_bounds(struct mali_render_state *r)
 {
+   const struct mali_render_desc *desc = &r->desc;
    /* Bounding box: the render area inside the framebuffer. */
    const VkRect2D *a = &desc->area;
    r->minx = MIN2((uint32_t)MAX2(a->offset.x, 0), desc->width - 1);
@@ -430,7 +430,7 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
 
    select_tile_size(cmd, r);
 
-   const bool any_preload = fb_bounds(r, desc);
+   const bool any_preload = fb_bounds(r);
 
 #if MALI_PRELOAD_ZS_EARLY
    mali_cover_init(&r->cover, r->minx, r->miny, r->maxx, r->maxy);
@@ -1486,7 +1486,7 @@ split_provoking(struct mali_cmd_buffer *cmd, uint8_t need)
     * superblock-aligned, in a pass that preloaded nothing at its start. */
    if (afbc_store) {
       const struct mali_cover cover = r->cover;
-      fb_bounds(r, &r->desc);
+      fb_bounds(r);
       r->cover = cover;
    }
    MALI_PER_ARCH(cmd_render_end)(cmd);

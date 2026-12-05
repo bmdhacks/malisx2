@@ -965,10 +965,12 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
       /* The bind block's three words are the baked position, varying and
        * fragment entries (mali_pipeline.c fill_bind): on v7 the first is
        * the vertex RSD (one for points and triangles alike), the second is
-       * 0 (no varying shader), the third the fragment code address. */
+       * 0 (no varying shader), the third the fragment code address. A
+       * vertex shader with no code has no RSD, and its draws no Vertex
+       * job. */
       t->vs_rsd = bd->spd[0];
       t->fs_code = bd->spd[2];
-      assert(t->vs_rsd);
+      assert(t->vs_rsd || !p->vs->bin_size);
    }
    /* A query that begins or ends changes the RSD only for a shader whose
     * early-ZS choice it changes. */
@@ -1487,9 +1489,14 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       return;
    }
 
-   /* Rasterizer discard: the Vertex job alone, as in panvk, which keeps
-    * the Tiler job only for an occlusion query. */
-   const bool tiling = !st->rs.rasterizer_discard_enable;
+   /* Rasterizer discard, or no position written (mali_gfx_discards): the
+    * Vertex job alone, as in panvk, which keeps the Tiler job only for an
+    * occlusion query. A vertex shader that writes nothing compiles to no
+    * code and has no RSD, and its Vertex job would read one at address 0:
+    * no job at all. */
+   const bool tiling = !mali_gfx_discards(cmd);
+   if (unlikely(!tiling) && !p->vs->bin_size)
+      return;
 
    /* The Invocation of both jobs (panvk_cmd_draw): (1, vertex range,
     * instances) workgroups of one invocation, with the graphics quirks. */
@@ -1806,7 +1813,9 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
    if (!arena)
       return;
 
-   const bool tiling = !st->rs.rasterizer_discard_enable;
+   const bool tiling = !mali_gfx_discards(cmd);
+   if (unlikely(!tiling) && !p->vs->bin_size)
+      return;
    struct mali_invocation_packed invocation;
    const uint32_t one[3] = {1, 1, 1};
    mali_v7_pack_invocation(&invocation, one, one, true);

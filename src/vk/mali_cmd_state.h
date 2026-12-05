@@ -1242,7 +1242,8 @@ mali_gfx_dyn_bake_dirty(const struct vk_dynamic_graphics_state *dyn)
 }
 
 /* Whether a draw reaches the rasterizer. A pipeline with rasterizer discard
- * (static, or set dynamically) makes a draw that nothing can observe on v9
+ * (static, or set dynamically), or whose last pre-rasterization stage
+ * writes no position, makes a draw that nothing can observe on v9
  * and v11: the vertex shader writes no descriptor-bound memory
  * (vertexPipelineStoresAndAtomics is off; a store through a buffer device
  * address is lost with the draw), there is no transform feedback or
@@ -1255,8 +1256,8 @@ static inline bool
 mali_gfx_discards(const struct mali_cmd_buffer *cmd)
 {
    const struct mali_gfx_bind *bd = &cmd->gfx.draw.pipeline->bind;
-   return unlikely(bd->dynamic ? cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable
-                               : bd->discard);
+   return unlikely(bd->discard) ||
+          unlikely(bd->dynamic && cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable);
 }
 
 /* Dynamic states this driver reads at draw time, per dirty group. */

@@ -179,8 +179,9 @@ struct mali_gfx_bind {
     * per draw; draw_id only on v7 and v9). */
    bool vs_first_vertex, vs_base_instance, vs_draw_id;
    bool dynamic;                  /* baked.uses_dynamic_state */
-   bool discard;                  /* static rasterizer discard (v9, v11: such a
-                                   * draw is dropped); false when dynamic */
+   bool discard;                  /* the pipeline draws nothing: static rasterizer
+                                   * discard (false when dynamic), or no position
+                                   * (mali_gfx_discards) */
    bool lines;                    /* PRIMITIVE_SIZE is the line width */
    bool has_fs;
    /* Copies of the static line width and input attachment map, when

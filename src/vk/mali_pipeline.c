@@ -897,7 +897,13 @@ fill_bind(struct mali_device *dev, struct mali_graphics_pipeline *p)
    bd->vary_size = p->fs ? p->vs->info.varyings.formats.generic_size_B : 0;
    bd->tls_size = bk->tls_size;
    bd->dynamic = bk->uses_dynamic_state;
-   bd->discard = !bk->uses_dynamic_state && p->state.rs.rasterizer_discard_enable;
+   /* The last pre-rasterization stage may write no gl_Position: the
+    * position is then undefined, and there is no position for the tiler
+    * to read (v7 reads address 0, v9 ends the job with a data fault, v11
+    * with a stream error). The pipeline draws nothing, whatever its
+    * rasterizer discard state. */
+   bd->discard = !(p->vs->info.outputs_written & VARYING_BIT_POS) ||
+                 (!bk->uses_dynamic_state && p->state.rs.rasterizer_discard_enable);
    /* A dynamic topology keeps the point size (mali_cmd_draw.c reads
     * baked.prim only when it is static). */
    bd->lines = bk->prim != MESA_PRIM_COUNT && u_reduced_prim(bk->prim) == MESA_PRIM_LINES;

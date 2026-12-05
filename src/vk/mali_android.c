@@ -265,10 +265,11 @@ mali_QueueSignalReleaseImageANDROID(VkQueue _queue, uint32_t waitSemaphoreCount,
  * place; without the import it copied every draw's vertices, ~70,000 a
  * second). A buffer of an image format is a dedicated image's memory: the
  * image is laid out from the buffer, linear with gralloc's stride
- * (mali_wsi_ahb_image_layout), and its dma-buf imported the same way.
- * Compressed (AFBC) buffers, YUV and implementation-defined formats are
- * refused. Export allocates a buffer with gralloc's no-AFBC usage, as for
- * swapchain buffers, so it is one we can import.
+ * (mali_wsi_ahb_image_layout) or AFBC when gralloc compressed it as this
+ * driver would, and its dma-buf imported the same way. Other compressed
+ * buffers, YUV and implementation-defined formats are refused. Export
+ * allocates a buffer with gralloc's no-AFBC usage, as for swapchain
+ * buffers, so it is one we can import.
  *
  * libnativewindow's functions are looked up, not linked: the driver links
  * nothing of Android's beyond libc and liblog.
@@ -542,13 +543,13 @@ mali_GetAndroidHardwareBufferPropertiesANDROID(VkDevice _device,
       struct mali_ahb_layout l;
       mali_ahb_handle_layout(&d, (uint64_t)MAX2(d.stride, d.width) * bpp * d.height * d.layers,
                              &l);
-      if (l.fd < 0 || l.compressed)
+      if (l.fd < 0 || (l.compressed && !l.afbc))
          return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "hardware buffer of %ux%u, format %u, usage 0x%llx: %s (%s, "
                           "modifiers 0x%x)", d.width, d.height, d.format,
                           (unsigned long long)d.usage,
-                          l.fd < 0 ? "no dma-buf" : "compressed, only linear buffers are "
-                                                    "importable",
+                          l.fd < 0 ? "no dma-buf" : "compressed in a layout this driver "
+                                                    "does not read",
                           l.name ? l.name : "handle not known", l.modifiers);
       const int64_t fd_size = mali_dmabuf_fd_size(l.fd);
       if (fd_size <= 0)

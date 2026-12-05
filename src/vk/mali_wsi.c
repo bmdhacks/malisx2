@@ -638,16 +638,29 @@ static const struct {
    const char *name;
    int fds, ints;            /* ints: the smallest count; more may follow */
    int magic, format, byte_stride;
+   int size;                 /* the whole buffer's bytes, all layers */
    int fd;                   /* which fd is the buffer's dma-buf */
+   /* The modifier bits of gralloc's AFBC that is MALI_MOD_AFBC's layout,
+    * or 0. On the RG 477V both GPU_FRAMEBUFFER and GPU_SAMPLED_IMAGE |
+    * GPU_FRAMEBUFFER buffers get 0xc410000, of every RGB format: aligned to
+    * 128x128 (8x8 superblocks of 16x16: tiled headers; 64x64 above 32 bits
+    * per pixel), headers padded to 4 KiB, one uncompressed-size body per
+    * superblock (33x17 RGBA8: 0x1000 + 64 x 1024 = 0x11000 bytes; 256x256
+    * FP16: 0x1000 + 256 x 2048). The same bits for FP16 and RGB565, which
+    * have no YUV transform, mean these bits name none. (0xc310000, with
+    * COMPOSER_OVERLAY, is laid out without tiled headers.) */
+   uint32_t afbc;
 } arm_layouts[] = {
-   /* RG 476H, Unisoc T820, Android 13: dma-buf, metadata memfd. */
-   {"Arm gralloc (Unisoc)", 2, 51, 0, 11, 17, 0},
+   /* RG 476H, Unisoc T820, Android 13: dma-buf, metadata memfd. Its AFBC
+    * (0x90000, 0x10000) has headers in rows, padded to 1 KiB: not
+    * MALI_MOD_AFBC's. */
+   {"Arm gralloc (Unisoc)", 2, 51, 0, 11, 17, 28, 0, 0},
    /* RG 477V, MediaTek MT6897, Android 14: MediaTek's gralloc_extra inode,
     * dma-buf, metadata memfd; 18 ints of MediaTek's before Arm's part. */
-   {"Arm gralloc (MediaTek)", 3, 60, 18, 30, 34, 1},
+   {"Arm gralloc (MediaTek)", 3, 60, 18, 30, 34, 8, 1, 0xc410000},
    /* RG Vita Pro, RK3576 (struct arm_gralloc_handle above): the format
-    * word's modifiers at 0x48, plane 0's byte stride at 0x50. */
-   {"Arm gralloc (Rockchip)", 2, ARM_GRALLOC_NUM_INTS, 0, 13, 15, 0},
+    * word's modifiers at 0x48, plane 0's byte stride at 0x50, size at 0x7c. */
+   {"Arm gralloc (Rockchip)", 2, ARM_GRALLOC_NUM_INTS, 0, 13, 15, 26, 0, 0},
 };
 
 void
@@ -671,7 +684,9 @@ mali_ahb_handle_layout(const struct mali_ahb_desc *d, uint64_t wanted,
       out->fd = fds[arm_layouts[i].fd];
       out->modifiers = (uint32_t)ints[arm_layouts[i].format] & 0xffff0000u;
       out->compressed = out->modifiers != 0;
+      out->afbc = out->compressed && out->modifiers == arm_layouts[i].afbc;
       out->row_stride = (uint32_t)ints[arm_layouts[i].byte_stride];
+      out->size = (uint32_t)ints[arm_layouts[i].size];
       return;
    }
 
@@ -691,6 +706,59 @@ mali_ahb_handle_layout(const struct mali_ahb_desc *d, uint64_t wanted,
                            (uint64_t)cand.size > ALIGN_POT(wanted, 4096);
       }
    }
+}
+
+/* An AFBC buffer laid out as MALI_MOD_AFBC (mali_ahb_handle_layout): the
+ * image takes that layout if it could have it as an attachment of ours
+ * (mali_image.c's can_use_afbc, less the usage, size and single layer it
+ * asks for: layers follow each other as gralloc lays them, 64x64x3 RGBA8
+ * is 3 x 0x11000), and only if it comes to gralloc's size of the buffer. */
+static VkResult
+ahb_afbc_layout(struct mali_device *dev, struct mali_image *image, const struct mali_ahb_desc *d,
+                const struct mali_ahb_layout *l, int *fd)
+{
+   const struct mali_physical_device *pdev = mali_device_physical(dev);
+   const struct vk_image *vi = &image->vk;
+   const enum pipe_format format = image->planes[0].format;
+   const enum mali_afbc_mode mode = mali_afbc_mode(format);
+   const bool r16 = mode == MALI_AFBC_R16 || mode == MALI_AFBC_R16G16 ||
+                    mode == MALI_AFBC_R16G16B16A16;
+   const char *why =
+      !pdev->afbc || pdev->arch < 9 ? "this GPU" :
+      mode == MALI_AFBC_NONE || (r16 && pdev->arch < 10) ? "the format" :
+      (vi->usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) ?
+                                "storage or host-transfer usage" :
+      (vi->create_flags & (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                           VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                           VK_IMAGE_CREATE_ALIAS_BIT)) ? "a mutable or aliased image" : NULL;
+   if (why)
+      return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "hardware buffer of %ux%u, format %u is AFBC (%s, modifiers 0x%x), "
+                       "which cannot be imported here: %s", d->width, d->height, d->format,
+                       l->name, l->modifiers, why);
+
+   const struct mali_image_layout_info info = {
+      .format = format,
+      .modifier = MALI_MOD_AFBC,
+      .width = vi->extent.width,
+      .height = vi->extent.height,
+      .depth = 1,
+      .samples = 1,
+      .levels = 1,
+      .layers = vi->array_layers,
+   };
+   struct mali_image_plane_layout *pl = &image->planes[0].layout;
+   if (!mali_image_plane_layout_init(&info, 0, pl) || pl->data_size != l->size)
+      return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "hardware buffer of %ux%u, format %u is AFBC (%s, modifiers 0x%x) of "
+                       "%llu bytes; this driver's layout of it would be %llu bytes",
+                       d->width, d->height, d->format, l->name, l->modifiers,
+                       (unsigned long long)l->size,
+                       (unsigned long long)pl->data_size);
+   image->size = pl->data_size;
+   image->vk.drm_format_mod = MALI_MOD_AFBC;
+   *fd = l->fd;
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -722,10 +790,13 @@ mali_wsi_ahb_image_layout(struct mali_device *dev, struct mali_image *image,
    if (l.fd < 0)
       return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                        "hardware buffer without a dma-buf");
+   if (l.afbc)
+      return ahb_afbc_layout(dev, image, d, &l, fd);
    if (l.compressed)
       return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                        "hardware buffer of %ux%u, format %u, usage 0x%llx is compressed "
-                       "(%s, modifiers 0x%x): only linear buffers are importable",
+                       "(%s, modifiers 0x%x): only linear buffers and AFBC laid out as "
+                       "this driver's are importable",
                        d->width, d->height, d->format, (unsigned long long)d->usage,
                        l.name ? l.name : "buffer bigger than its rows", l.modifiers);
    if (!row || row % 64 || row > UINT32_MAX || row < (uint64_t)d->width * bpp)

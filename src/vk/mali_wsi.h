@@ -90,6 +90,12 @@ struct mali_ahb_layout {
    uint32_t row_stride;      /* bytes, 0 if the handle does not say */
    uint32_t modifiers;       /* Arm gralloc format modifier bits (16..31) */
    bool compressed;          /* not linear (AFBC or another modifier) */
+   /* Compressed exactly as MALI_MOD_AFBC lays a plane out (16x16
+    * superblocks, tiled headers, sparse bodies, no YUV transform), and
+    * gralloc's size of the whole buffer to check that against (0: not
+    * known). */
+   bool afbc;
+   uint64_t size;
 };
 void mali_ahb_handle_layout(const struct mali_ahb_desc *d, uint64_t wanted,
                             struct mali_ahb_layout *out);
@@ -97,11 +103,16 @@ void mali_ahb_handle_layout(const struct mali_ahb_desc *d, uint64_t wanted,
 /*
  * Lay out an image created for AHardwareBuffer memory (it is bound to that
  * memory by a dedicated allocation) from the buffer: linear, with the
- * buffer's row stride, layers back to back. The image's format, size and
- * layers must match the buffer's, with one level and one sample.
- * VK_ERROR_INVALID_EXTERNAL_HANDLE, with a log line, for a buffer that
- * cannot be read so (an AFBC buffer, a stride the GPU cannot take, no
- * stride at all). *fd is the buffer's dma-buf (the handle's; not a dup).
+ * buffer's row stride, layers back to back; or AFBC when gralloc
+ * compressed it the way MALI_MOD_AFBC lays a plane out (the RG 477V's
+ * gralloc for GPU render targets) and the image can be AFBC here (a
+ * format with an AFBC mode on this arch, no format reinterpretation, no
+ * storage), checked against gralloc's own size of the buffer. The
+ * image's format, size and layers must match the buffer's, with one level
+ * and one sample. VK_ERROR_INVALID_EXTERNAL_HANDLE, with a log line, for a
+ * buffer that cannot be read (another compression, a stride the GPU cannot
+ * take, no stride at all). *fd is the buffer's dma-buf (the handle's; not
+ * a dup).
  */
 VkResult mali_wsi_ahb_image_layout(struct mali_device *dev, struct mali_image *image,
                                    const struct mali_ahb_desc *d, int *fd);

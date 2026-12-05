@@ -473,7 +473,8 @@ struct mali_cmd_buffer {
     * reset zeroes; freed at destroy). */
    struct mali_push_shadows push_shadow;
 
-   /* Thread-local storage shared by every job of the command buffer. */
+   /* The device TLS buffer (dev->tls) the command buffer's jobs use now
+    * (mali_cmd_buffer.h). */
    struct {
       uint32_t size;
       uint64_t gpu;

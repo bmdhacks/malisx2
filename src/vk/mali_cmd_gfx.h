@@ -62,13 +62,10 @@ struct mali_cmd_slab {
    bool recycle;
    /* A MALI_WLS_SLAB_SIZE slab, kept on the device's free_wls_slabs. */
    bool wls;
-   /* A TLS buffer, kept on the device's free_tls_slabs. */
-   bool tls;
 };
 
 #define MALI_WLS_SLAB_SIZE (4ull << 20)
 #define MALI_FREE_WLS_SLABS_MAX 16
-#define MALI_FREE_TLS_SLABS_MAX 4
 
 /* The slab a command buffer carves its dispatches' WLS buffers from. */
 struct mali_wls_state {
@@ -584,8 +581,8 @@ MALI_PER_ARCH_DECL(void, fb_fill_tsd,
 /* ---------------------------------------------------------------------- */
 /* mali_cmd_state.c                                                        */
 
-/* The per-thread TLS buffer of the command buffer, grown to at least
- * tls_size bytes per thread. 0 on failure. */
+/* The device's TLS buffer for at least tls_size bytes per thread, or the
+ * larger one the command buffer already uses (cmd->tls). 0 on failure. */
 MALI_PER_ARCH_DECL(uint64_t, cmd_tls_buffer, (struct mali_cmd_buffer *cmd, uint32_t tls_size));
 
 /*

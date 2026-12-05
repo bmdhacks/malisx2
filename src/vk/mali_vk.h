@@ -361,6 +361,10 @@ struct mali_queue {
 
 VK_DEFINE_HANDLE_CASTS(mali_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
 
+/* Per-thread TLS size classes, 16 << k bytes: up to the 32 KiB per thread
+ * a shader may use (mali_shader.c). */
+#define MALI_TLS_CLASSES 12
+
 struct mali_device {
    struct vk_device vk;
 
@@ -398,9 +402,13 @@ struct mali_device {
    /* Free MALI_WLS_SLAB_SIZE slabs for dispatches' shared memory. */
    struct list_head free_wls_slabs;
    unsigned free_wls_slab_count;
-   /* Free TLS buffers, any size. */
-   struct list_head free_tls_slabs;
-   unsigned free_tls_slab_count;
+   /* Shader TLS buffers, one per per-thread size class (16 << k bytes per
+    * thread), allocated on first use under slab_lock and freed with the
+    * device. Every command buffer and queue uses the same ones: the
+    * hardware places a thread's stack by core and thread slot, and a slot
+    * runs one thread at a time, so jobs that use one buffer with the same
+    * stride never share a stack, whichever command buffer they came from. */
+   struct mali_kbase_bo tls[MALI_TLS_CLASSES];
 
    /* Internal shaders, compiled on first use. */
    simple_mtx_t meta_lock;

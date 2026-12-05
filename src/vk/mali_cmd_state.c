@@ -291,54 +291,49 @@ MALI_PER_ARCH(gfx_fau_fill)(const struct mali_shader *s, const void *sysvals, co
 uint64_t
 MALI_PER_ARCH(cmd_tls_buffer)(struct mali_cmd_buffer *cmd, uint32_t tls_size)
 {
-   struct mali_device *dev = cmd->dev;
-   const struct mali_thread_props tp = mali_thread_props(dev);
-
    /* Per thread: the next power of two of the size, at least 16 bytes; for
     * every thread slot of every core (pan_get_total_stack_size). */
    unsigned per_thread = util_next_power_of_two(ALIGN_POT(tls_size, 16));
-#if PAN_ARCH >= 10
-   const unsigned slots = tp.max_threads_per_core;
-#else
-   /* On the job manager the hardware indexes the buffer by TLS thread
-    * slot, and THREAD_TLS_ALLOC (the slot count per core) may be larger
-    * than the thread count, which it rounds up to a power of two. The
-    * kernel reports 0 when the register does not exist; the thread count
-    * is then the slot count (Mesa and kbase both fall back the same way). */
-   const unsigned slots = MAX2(dev->kbase->props.thread_tls_alloc, tp.max_threads_per_core);
-#endif
    if (per_thread > cmd->tls.size) {
-      uint64_t total = (uint64_t)per_thread * slots * tp.core_id_range;
-      /* A free buffer of the device large enough, the smallest such. */
-      struct mali_cmd_slab *s = NULL;
+      /* The device's buffer for this size class. Every job that uses it
+       * gives the same stride (mali_cmd_tls_size_field), so it can serve
+       * every command buffer at once and none holds one of its own. */
+      struct mali_device *dev = cmd->dev;
+      const unsigned k = util_logbase2(per_thread / 16);
+      assert(k < MALI_TLS_CLASSES);
+      struct mali_kbase_bo *bo = &dev->tls[k];
       simple_mtx_lock(&dev->slab_lock);
-      list_for_each_entry(struct mali_cmd_slab, f, &dev->free_tls_slabs, link) {
-         if (f->bo.size >= total && (!s || f->bo.size < s->bo.size))
-            s = f;
-      }
-      if (s) {
-         list_del(&s->link);
-         dev->free_tls_slab_count--;
-      }
-      simple_mtx_unlock(&dev->slab_lock);
-      if (!s) {
+      if (!bo->gpu_va) {
+         const struct mali_thread_props tp = mali_thread_props(dev);
+#if PAN_ARCH >= 10
+         const unsigned slots = tp.max_threads_per_core;
+#else
+         /* On the job manager the hardware indexes the buffer by TLS
+          * thread slot, and THREAD_TLS_ALLOC (the slot count per core) may
+          * be larger than the thread count, which it rounds up to a power
+          * of two. The kernel reports 0 when the register does not exist;
+          * the thread count is then the slot count (Mesa and kbase both
+          * fall back the same way). */
+         const unsigned slots =
+            MAX2(dev->kbase->props.thread_tls_alloc, tp.max_threads_per_core);
+#endif
          /* TLS memory: GPU group 9. */
-         s = calloc(1, sizeof(*s));
          const struct mali_kbase_alloc_info ai = {
-            .size = total,
+            .size = (uint64_t)per_thread * slots * tp.core_id_range,
             .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_TLS),
             .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL_TLS,
          };
-         if (!s || mali_kbase_alloc(dev->kbase, &ai, &s->bo) != MALI_KBASE_SUCCESS) {
-            free(s);
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            return 0;
-         }
-         s->tls = true;
+         if (mali_kbase_alloc(dev->kbase, &ai, bo) != MALI_KBASE_SUCCESS)
+            *bo = (struct mali_kbase_bo){0};
       }
-      list_addtail(&s->link, &cmd->slabs);
+      const uint64_t gpu = bo->gpu_va;
+      simple_mtx_unlock(&dev->slab_lock);
+      if (!gpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return 0;
+      }
       cmd->tls.size = per_thread;
-      cmd->tls.gpu = s->bo.gpu_va;
+      cmd->tls.gpu = gpu;
    }
    return cmd->tls.gpu;
 }

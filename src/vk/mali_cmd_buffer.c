@@ -144,17 +144,6 @@ slab_release(struct mali_device *dev, struct mali_cmd_slab *s)
       if (!s)
          return;
    }
-   if (s->tls) {
-      simple_mtx_lock(&dev->slab_lock);
-      if (dev->free_tls_slab_count < MALI_FREE_TLS_SLABS_MAX) {
-         list_add(&s->link, &dev->free_tls_slabs);
-         dev->free_tls_slab_count++;
-         s = NULL;
-      }
-      simple_mtx_unlock(&dev->slab_lock);
-      if (!s)
-         return;
-   }
    if (s->recycle) {
       simple_mtx_lock(&dev->slab_lock);
       if (dev->free_slab_count < MALI_CMD_FREE_SLABS_MAX) {

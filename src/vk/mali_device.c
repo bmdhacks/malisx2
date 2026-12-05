@@ -176,7 +176,8 @@ mali_device_set_lost(struct mali_device *dev, const char *fmt, ...)
 }
 
 /* Frees the device's cached command-buffer slabs (both back halves fill
- * dev->free_slabs) and the command-stream back half's WLS and TLS slabs. */
+ * dev->free_slabs), the command-stream back half's WLS slabs and the TLS
+ * buffers. */
 static void
 cmd_slabs_finish(struct mali_device *dev)
 {
@@ -192,12 +193,11 @@ cmd_slabs_finish(struct mali_device *dev)
       free(s);
    }
    dev->free_wls_slab_count = 0;
-   list_for_each_entry_safe(struct mali_cmd_slab, s, &dev->free_tls_slabs, link) {
-      list_del(&s->link);
-      mali_kbase_free(dev->kbase, &s->bo);
-      free(s);
+   for (unsigned k = 0; k < MALI_TLS_CLASSES; k++) {
+      if (dev->tls[k].gpu_va)
+         mali_kbase_free(dev->kbase, &dev->tls[k]);
+      dev->tls[k] = (struct mali_kbase_bo){0};
    }
-   dev->free_tls_slab_count = 0;
 }
 
 /*
@@ -214,7 +214,6 @@ device_fe_state_init(struct mali_device *dev)
    simple_mtx_init(&dev->slab_lock, mtx_plain);
    list_inithead(&dev->free_slabs);
    list_inithead(&dev->free_wls_slabs);
-   list_inithead(&dev->free_tls_slabs);
    simple_mtx_init(&dev->meta_lock, mtx_plain);
    mtx_init(&dev->meta_mtx, mtx_plain);
    cnd_init(&dev->meta_cond);

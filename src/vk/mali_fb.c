@@ -1277,7 +1277,9 @@ set_target(struct mali_fb_target *t, const struct mali_image_view *view, unsigne
    t->format = format;
    t->load = att_load(att->loadOp);
    t->store = att_store(att);
-   t->store_none = att->storeOp == VK_ATTACHMENT_STORE_OP_NONE;
+   /* NONE, the one op past these two (one unsigned compare). */
+   t->store_none = att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+                   att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE;
 }
 
 /*

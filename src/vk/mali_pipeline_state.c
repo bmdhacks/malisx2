@@ -776,6 +776,21 @@ draw_mode(enum mesa_prim prim)
       return MALI_DRAW_MODE_TRIANGLE_STRIP;
    case MESA_PRIM_TRIANGLE_FAN:
       return MALI_DRAW_MODE_TRIANGLE_FAN;
+#if PAN_ARCH >= 9
+   /* An adjacency topology with no geometry shader draws its primitives
+    * and skips the adjacent vertices; the tiler has a mode for each
+    * (panvk's CSF path maps them the same way). Only the command-stream
+    * frontend offers geometryShader, which the topology needs; v7 has no
+    * such modes. */
+   case MESA_PRIM_LINES_ADJACENCY:
+      return MALI_DRAW_MODE_LINES_ADJACENCY;
+   case MESA_PRIM_LINE_STRIP_ADJACENCY:
+      return MALI_DRAW_MODE_LINE_STRIP_ADJACENCY;
+   case MESA_PRIM_TRIANGLES_ADJACENCY:
+      return MALI_DRAW_MODE_TRIANGLES_ADJACENCY;
+   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
+      return MALI_DRAW_MODE_TRIANGLE_STRIP_ADJACENCY;
+#endif
    default:
       return MALI_DRAW_MODE_NONE;
    }

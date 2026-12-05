@@ -118,22 +118,9 @@ mali_jm_draw_tmpl_init(struct mali_jm_draw_tmpl *t)
    memset(t, 0, sizeof(*t));
 }
 
-/* The Primitive word's First provoking vertex bit (word 0 only; the count
- * is packed as 1 because the v7 packer encodes it minus one and asserts
- * it is at least 1). */
-static inline uint32_t
-prim_provoking_bit(void)
-{
-   struct mali_primitive_packed p;
-   pan_pack_nodefaults(&p, PRIMITIVE, cfg) {
-      cfg.first_provoking_vertex = true;
-      cfg.index_count = 1;
-   }
-   return p.opaque[0];
-}
-
-/* The Primitive word's Index type field for `type` (word 0 only, the
- * count packed as in prim_provoking_bit). */
+/* The Primitive word's Index type field for `type` (word 0 only; the
+ * count is packed as 1 because the v7 packer encodes it minus one and
+ * asserts it is at least 1). */
 static inline uint32_t
 prim_index_type(enum mali_index_type type)
 {
@@ -1305,14 +1292,14 @@ emit_tiler_job(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di,
                bool ns)
 {
    const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
-   const struct mali_render_state *r = &cmd->gfx.render;
    const struct mali_jm_draw_tmpl *t = &cmd->jm.draw;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
    memcpy(pan_section_ptr(tj.cpu, TILER_JOB, INVOCATION), invocation, sizeof(*invocation));
 
-   /* panvk_emit_tiler_primitive: the baked flags, this draw's index
-    * type, the pass's provoking vertex, and the counts. */
+   /* panvk_emit_tiler_primitive: the baked flags (the pipeline's
+    * provoking vertex among them), this draw's index type, and the
+    * counts. */
    struct mali_primitive_packed prim;
    pan_pack(&prim, PRIMITIVE, cfg) {
       cfg.index_count = di->count;
@@ -1326,8 +1313,7 @@ emit_tiler_job(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di,
    }
    const enum mali_index_type index_type =
       di->indexed ? mali_gfx_index_type(d->ib.index_size) : MALI_INDEX_TYPE_NONE;
-   prim.opaque[0] = (t->prim0 & ~prim_provoking_bit()) | prim_index_type(index_type) |
-                    (r->first_provoking_vertex ? prim_provoking_bit() : 0);
+   prim.opaque[0] = t->prim0 | prim_index_type(index_type);
    if (cmd->jm.depth_cull & VK_DEPTH_CULL_OVERRIDE_BIT_MALISX2) {
       /* vkCmdSetDepthCullMALISX2: the Primitive's Low and High Depth Cull
        * (word 0 bits 16 and 17, genxml v7.xml); outside them the depth is

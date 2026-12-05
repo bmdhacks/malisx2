@@ -301,13 +301,18 @@ struct mali_render_state {
    int crc_rt;
    uint32_t crc_clear_lo;
 
-   /* The Tiler Context's and Framebuffer Parameters' First provoking
-    * vertex bit (provokingVertexModePerPipeline is false: one mode for
-    * the whole pass). Taken from the first pipeline bound while the pass
-    * is active (mali_gfx_update_dirty); true, the hardware and Vulkan
-    * default, until one is. */
+   /* The pass's provoking-vertex mode: the Tiler Context's and
+    * Framebuffer Parameters' First provoking vertex bit on v9 and later,
+    * one bit for the whole pass; on v7 only the in-pass full-screen Tiler
+    * jobs read it, each draw has its own bit. True, the hardware and
+    * Vulkan default, until the pass's first app draw sets it from its
+    * pipeline (pv_set). On v9 and later pv_need is the mode a draw that
+    * reads a flat input fixed (MALI_PV_FIRST, MALI_PV_LAST; 0: none yet):
+    * a later such draw in the other mode splits the pass (mali_fb.c
+    * mali_fb_provoking). */
    bool first_provoking_vertex;
-   bool first_provoking_vertex_set;
+   bool pv_set;
+   uint8_t pv_need;
 
    /* v10's CRC (mali_fb_build, mali_cmd_render.c): the pass covers every
     * tile of the CRC target, and Framebuffer Parameters word 12 and word 1
@@ -346,6 +351,11 @@ enum mali_gfx_dirty {
    MALI_GFX_DIRTY_PASS     = 1u << 9,   /* TILER_CTX, TSD */
    MALI_GFX_DIRTY_OQ       = 1u << 10,  /* the occlusion query the draws count into */
    MALI_GFX_DIRTY_ALL      = (1u << 11) - 1,
+   /* Not in ALL: the next draw checks its pipeline's provoking-vertex mode
+    * against the pass's (mali_fb_provoking). Set when a pass begins, and
+    * on v9 and later when a pipeline is bound whose mode the pass has not
+    * taken yet. */
+   MALI_GFX_DIRTY_PV       = 1u << 11,
 };
 
 /* mali_gfx_draw_state::dynoff_pending. */
@@ -480,9 +490,10 @@ MALI_PER_ARCH_DECL(bool, cmd_render_tiler, (struct mali_cmd_buffer *cmd));
 
 /* Repacks every layer's Tiler Context with the pass's current
  * first_provoking_vertex: for when a full-screen draw built them (with
- * the default) before an app pipeline set the pass's mode
- * (mali_gfx_update_dirty). A no-op write of the same static words the
- * initial build packed, so it is safe to call again mid-recording. */
+ * the default), or draws whose fragment shader reads no flat input did,
+ * before a pipeline set the pass's mode (mali_fb_provoking). A no-op
+ * write of the same static words the initial build packed, so it is
+ * safe to call again mid-recording. */
 MALI_PER_ARCH_DECL(void, cmd_render_tiler_set_provoking_vertex,
                    (struct mali_cmd_buffer *cmd));
 
@@ -499,6 +510,21 @@ MALI_PER_ARCH_DECL(void, cmd_render_tiler_set_provoking_vertex,
  */
 MALI_PER_ARCH_DECL(bool, fb_begin,
                    (struct mali_cmd_buffer *cmd, const struct mali_render_desc *desc));
+
+/* mali_render_state::pv_need and mali_gfx_bind::pv_need. */
+#define MALI_PV_FIRST 1
+#define MALI_PV_LAST  2
+
+/*
+ * MALI_GFX_DIRTY_PV, from the draw (mali_gfx_update_dirty): the first app
+ * draw of the pass sets the pass's provoking-vertex mode from its
+ * pipeline. On v9 and later the mode is one bit for the pass, and only a
+ * draw whose fragment shader reads a flat input depends on it; the first
+ * such draw fixes it, and one in the other mode ends the pass storing
+ * every target and goes on in a new one that loads them, as a suspended
+ * and resumed render pass instance does. False on allocation failure.
+ */
+MALI_PER_ARCH_DECL(bool, fb_provoking, (struct mali_cmd_buffer *cmd));
 
 /* A pass without attachments takes its sample count from its first draw's
  * rasterization samples (Vulkan has every draw of such a pass agree):

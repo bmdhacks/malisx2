@@ -1057,12 +1057,18 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
 #else
    /* v7: the Primitive section of the Tiler job; word 0 is the flags, with
     * no rotation, index override or layer bits. The draw sets the index
-    * type and the pass's first_provoking_vertex bit in it. */
+    * type in it. */
    struct mali_primitive_packed tiler;
    pan_pack(&tiler, PRIMITIVE, cfg) {
       /* panvk_emit_tiler_primitive: the tiler's task split, and the
        * primitive index written back for a fragment shader that reads it. */
       cfg.job_task_split = 6;
+      /* The provoking vertex is per draw on v7, so each pipeline has its
+       * own mode (provokingVertexModePerPipeline). Lines take it from this
+       * bit too: the Draw descriptor's Flat Shading Vertex stays set for
+       * them (above, as panvk does), and the CTS's first- and last-vertex
+       * line cases pass on the G52 with that pair. */
+      cfg.first_provoking_vertex = rs->provoking_vertex != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
       cfg.primitive_index_writeback = fs_reads_prim_id;
       /* The counts are per draw and only word 0 is kept; the packer
        * stores the index count minus one and asserts it is at least 1. */

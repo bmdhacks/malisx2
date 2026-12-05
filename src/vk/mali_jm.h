@@ -292,7 +292,7 @@ struct mali_v7_desc_tables {
  */
 struct mali_jm_draw_tmpl {
    /* Per pipeline (MALI_GFX_DIRTY_PIPELINE). */
-   uint32_t prim0;          /* Primitive word 0 without index type and provoking vertex */
+   uint32_t prim0;          /* Primitive word 0 without the index type */
    uint32_t dcd0;           /* Draw word 0: the baked culling / front face / flat bits */
    uint64_t vs_rsd;         /* the vertex shader's Renderer State Descriptor */
    uint64_t fs_code;        /* the fragment shader's code address, 0 without one */

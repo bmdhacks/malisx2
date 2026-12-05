@@ -908,6 +908,17 @@ fill_bind(struct mali_device *dev, struct mali_graphics_pipeline *p)
     * baked.prim only when it is static). */
    bd->lines = bk->prim != MESA_PRIM_COUNT && u_reduced_prim(bk->prim) == MESA_PRIM_LINES;
    bd->has_fs = p->fs != NULL;
+#if PAN_ARCH >= 9
+   /* What the pass's provoking-vertex bit changes: which vertex a flat
+    * input comes from (the compiler notes any flat varying load), and
+    * which vertex's layer the tiler takes. The rasterization of the other
+    * draws is the same in either mode. */
+   if ((p->fs && p->fs->info.bifrost.uses_flat_shading) ||
+       (p->vs->info.outputs_written & VARYING_BIT_LAYER))
+      bd->pv_need = p->state.rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                       ? MALI_PV_LAST
+                       : MALI_PV_FIRST;
+#endif
    bd->vs_sets = stage_sets(p->vs);
    bd->vs_first_vertex =
       BITSET_TEST(p->vs->fau.used_sysvals,
@@ -935,6 +946,12 @@ fill_bind(struct mali_device *dev, struct mali_graphics_pipeline *p)
       bd->static_mask |= MALI_GFX_STATIC_LINE_WIDTH;
    if (BITSET_TEST(set, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP))
       bd->static_mask |= MALI_GFX_STATIC_IAL;
+   /* The geometry and tessellation lowerings order their primitives'
+    * vertices by the mode, a system value taken from the command buffer's
+    * state (mali_gfx_fill_sysvals); pipelines in different modes may share
+    * a pass. */
+   if (p->gs || p->tess)
+      bd->static_mask |= MALI_GFX_STATIC_PROVOKING;
 
    bd->line_width = p->state.rs.line.width;
    bd->ial = p->state.ial;

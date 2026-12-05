@@ -2119,9 +2119,10 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .shaderDenormFlushToZeroFloat16 = float_controls_for_arch(p->arch_major),
       .shaderDenormFlushToZeroFloat32 = float_controls_for_arch(p->arch_major),
 
-      /* VK_EXT_provoking_vertex: the hardware bit is per render pass, not
-       * per pipeline (panvk reports the same). */
-      .provokingVertexModePerPipeline = false,
+      /* VK_EXT_provoking_vertex: per draw on v7 (the Primitive word);
+       * one bit per render pass on v9 and later, where a draw in the other
+       * mode splits the pass (mali_fb.c mali_fb_provoking). */
+      .provokingVertexModePerPipeline = true,
       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
 
       /* VK_KHR_dynamic_rendering_local_read (get_features): depth and

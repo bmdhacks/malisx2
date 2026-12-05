@@ -510,9 +510,7 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
    sv->vs.viewport_pass = d->vp_pass;
    sv->vs.provoking_last =
       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
-   sv->poly.vertex_params = d->poly_vertex_params;
-   sv->poly.geometry_params = d->poly_geometry_params;
-   sv->poly.tess_params = d->poly_tess_params;
+   sv->draw = d->sysvals;
 #if PAN_ARCH >= 9
    /* On v7 these words are v7_desc.sets, which the v7 draw fills: BLEND
     * reads the Blend descriptors from the blend FAU slots (mali_shader.h). */

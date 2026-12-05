@@ -306,9 +306,9 @@ draw_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    if (g->fused_slots) {
       /* One draw (mali_shader.c fused_gs_rast): a list of fused_slots
        * vertices per input primitive, for each instance. */
-      d->poly_vertex_params = upload(cmd, &vp, sizeof(vp));
-      d->poly_geometry_params = upload(cmd, &gp, sizeof(gp));
-      if (!d->poly_vertex_params || !d->poly_geometry_params)
+      d->sysvals.poly.vertex_params = upload(cmd, &vp, sizeof(vp));
+      d->sysvals.poly.geometry_params = upload(cmd, &gp, sizeof(gp));
+      if (!d->sysvals.poly.vertex_params || !d->sysvals.poly.geometry_params)
          return;
       d->first_vertex = di->vertex_offset;
       d->base_instance = di->first_instance;
@@ -337,9 +337,9 @@ draw_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       isz = 1;
    }
 
-   d->poly_vertex_params = upload(cmd, &vp, sizeof(vp));
-   d->poly_geometry_params = upload(cmd, &gp, sizeof(gp));
-   if (!d->poly_vertex_params || !d->poly_geometry_params || (isz && !ib))
+   d->sysvals.poly.vertex_params = upload(cmd, &vp, sizeof(vp));
+   d->sysvals.poly.geometry_params = upload(cmd, &gp, sizeof(gp));
+   if (!d->sysvals.poly.vertex_params || !d->sysvals.poly.geometry_params || (isz && !ib))
       return;
 
    /* The vertex shader over (vertices, instances), then the geometry
@@ -578,9 +578,9 @@ draw_tess(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       vp.index_size_B = isz;
       vp.index_buffer_range_el = poly_index_buffer_range_el(d->ib.size / isz, di->first_index);
    }
-   d->poly_vertex_params = upload(cmd, &vp, sizeof(vp));
-   d->poly_tess_params = upload(cmd, &tp, sizeof(tp));
-   if (!d->poly_vertex_params || !d->poly_tess_params)
+   d->sysvals.poly.vertex_params = upload(cmd, &vp, sizeof(vp));
+   d->sysvals.poly.tess_params = upload(cmd, &tp, sizeof(tp));
+   if (!d->sysvals.poly.vertex_params || !d->sysvals.poly.tess_params)
       return;
 
    d->first_vertex = di->vertex_offset;
@@ -630,7 +630,7 @@ draw_tess(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    const unsigned domain = t->mode == TESS_PRIMITIVE_ISOLINES ? 0
                            : t->mode == TESS_PRIMITIVE_QUADS  ? 2
                                                               : 1;
-   const struct mali_meta_tess_push push = {.params = d->poly_tess_params};
+   const struct mali_meta_tess_push push = {.params = d->sysvals.poly.tess_params};
    const uint32_t groups[3] = {DIV_ROUND_UP(patches, 64), 1, 1};
    const uint32_t one[3] = {1, 1, 1};
    const struct mali_shader *count =

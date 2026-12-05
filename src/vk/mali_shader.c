@@ -251,13 +251,13 @@ lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       break;
 #if MALI_WITH_POLY && PAN_ARCH >= 10
    case nir_intrinsic_load_vertex_param_buffer_poly:
-      val = load_sysval(b, graphics, 64, poly.vertex_params);
+      val = load_sysval(b, graphics, 64, draw.poly.vertex_params);
       break;
    case nir_intrinsic_load_geometry_param_buffer_poly:
-      val = load_sysval(b, graphics, 64, poly.geometry_params);
+      val = load_sysval(b, graphics, 64, draw.poly.geometry_params);
       break;
    case nir_intrinsic_load_tess_param_buffer_poly:
-      val = load_sysval(b, graphics, 64, poly.tess_params);
+      val = load_sysval(b, graphics, 64, draw.poly.tess_params);
       break;
    case nir_intrinsic_load_provoking_last:
       val = load_sysval(b, graphics, bit_size, vs.provoking_last);
@@ -267,7 +267,7 @@ lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       val = nir_imm_int64(b, PAN_SHADER_OOB_ADDRESS);
       break;
    case nir_intrinsic_load_input_topology_poly: {
-      nir_def *p = load_sysval(b, graphics, 64, poly.geometry_params);
+      nir_def *p = load_sysval(b, graphics, 64, draw.poly.geometry_params);
       val = nir_load_global(b, 1, 32,
                             nir_iadd_imm(b, p, offsetof(struct poly_geometry_params,
                                                         input_topology)),

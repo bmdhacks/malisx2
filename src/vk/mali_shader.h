@@ -84,6 +84,26 @@ struct mali_input_attachment_info {
    uint32_t conversion;
 };
 
+/*
+ * The system values the command buffer's draw state holds as they are
+ * (mali_gfx_draw_state::sysvals); the draw copies them in one piece
+ * (mali_cmd_state.h mali_gfx_fill_sysvals).
+ */
+struct mali_gfx_draw_sysvals {
+   /* Geometry shaders (mali_gs.c): the draw's libpoly parameter blocks
+    * (struct poly_vertex_params, poly_geometry_params, poly_tess_params). */
+   struct {
+      mali_aligned_u64 vertex_params;
+      mali_aligned_u64 geometry_params;
+      mali_aligned_u64 tess_params;
+   } poly;
+   /* The depth bounds test of a fragment shader that has it (mali_shader.c,
+    * "Depth bounds"): the bounds, or -inf and +inf when the test is off. */
+   struct {
+      float min, max;
+   } depth_bounds;
+} __attribute__((aligned(8)));
+
 struct mali_graphics_sysvals {
    /* Blend constants first: blend shaders read them from FAU 0-1 whatever
     * the fragment shader's packing. */
@@ -139,13 +159,7 @@ struct mali_graphics_sysvals {
     * job manager draws once per view and sets it (mali_jm_cmd_draw.c,
     * mali_jm_cmd_draw_v7.c); 0 outside multiview. */
    uint32_t view_index;
-   /* Geometry shaders (mali_gs.c): the draw's libpoly parameter blocks
-    * (struct poly_vertex_params, poly_geometry_params, poly_tess_params). */
-   struct {
-      mali_aligned_u64 vertex_params;
-      mali_aligned_u64 geometry_params;
-      mali_aligned_u64 tess_params;
-   } poly;
+   struct mali_gfx_draw_sysvals draw;
 } __attribute__((aligned(8)));
 
 static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==

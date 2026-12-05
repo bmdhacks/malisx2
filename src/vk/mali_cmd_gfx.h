@@ -395,6 +395,13 @@ struct mali_gfx_draw_state {
     * passed. Draws recorded meanwhile carry them (MALI_GFX_DIRTY_OQ). */
    uint64_t oq_addr;
    bool oq_precise;
+   /* (These two sit in what would be padding.) The tessellator's heap was
+    * emptied in this command buffer. */
+   bool poly_heap_reset;
+   /* The viewport this pass of a draw goes to: 0, or for a pipeline whose
+    * vertex shader writes gl_ViewportIndex, each viewport in turn
+    * (mali_cmd_draw.c). */
+   uint32_t vp_pass;
 
    struct {
       uint64_t addr;
@@ -421,16 +428,11 @@ struct mali_gfx_draw_state {
    const struct vk_vertex_input_state *vi;
    const uint16_t *vi_strides;
 
-   /* The last geometry-shader draw's libpoly parameter blocks, which its
-    * rasterization shader reads (mali_cmd_draw.c draw_gs). */
-   uint64_t poly_vertex_params, poly_geometry_params, poly_tess_params;
-   /* The tessellator's heap was emptied in this command buffer. */
-   bool poly_heap_reset;
-
-   /* The viewport this pass of a draw goes to: 0, or for a pipeline whose
-    * vertex shader writes gl_ViewportIndex, each viewport in turn
-    * (mali_cmd_draw.c). */
-   uint32_t vp_pass;
+   /* System values kept here as the shaders read them: the last
+    * geometry-shader draw's libpoly parameter blocks, which its
+    * rasterization shader reads (mali_cmd_draw.c draw_gs), and the bound
+    * pipeline's depth bounds (mali_gfx_update_dirty). */
+   struct mali_gfx_draw_sysvals sysvals;
 
    /* The mali_gfx_bind table keys of the tables in SRT_0 and SRT_2. */
    uint32_t vs_srt_key, fs_srt_key;

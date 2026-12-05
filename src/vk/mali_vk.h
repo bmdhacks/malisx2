@@ -278,6 +278,7 @@ struct mali_jm_idraw_rec {
    uint32_t indexed;
    uint32_t index_shift;    /* log2 of the index size */
    uint64_t indices;        /* the bound index buffer, its offset applied */
+   uint32_t index_elems;    /* v9: indices in the bound range */
    uint64_t job;            /* v9: the Malloc Vertex job; v7: the Vertex job */
    uint64_t tiler_job;      /* v7: the Tiler job, 0 without one */
    uint64_t first_vertex;   /* FAU words of the vertex shader's system values */

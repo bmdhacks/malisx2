@@ -1451,6 +1451,11 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
       graphics_pipeline_destroy(&dev->vk, &p->base.vk, alloc);
       goto out;
    }
+   /* Robust vertex input (robustBufferAccess, or the pipeline's
+    * robustness): the v9 draw keeps its index reads inside the bound
+    * index buffer (mali_jm_cmd_draw.c draw_clamped). */
+   p->bind.robust_indices =
+      vs->rs.vertex_inputs != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
 
    *out = vk_pipeline_to_handle(&p->base.vk);
    result = VK_SUCCESS;

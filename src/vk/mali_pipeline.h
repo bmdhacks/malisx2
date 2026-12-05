@@ -182,6 +182,8 @@ struct mali_gfx_bind {
    bool discard;                  /* the pipeline draws nothing: static rasterizer
                                    * discard (false when dynamic), or no position
                                    * (mali_gfx_discards) */
+   bool robust_indices;           /* robust vertex input: v9 keeps index reads in
+                                   * the bound range */
    bool lines;                    /* PRIMITIVE_SIZE is the line width */
    bool has_fs;
    /* Copies of the static line width and input attachment map, when

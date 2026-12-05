@@ -386,6 +386,26 @@ emit_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c)
    return true;
 }
 
+static void draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di);
+
+/* An indexed draw whose indices run past the end of the bound index buffer
+ * range, with robust vertex input (robustBufferAccess or the pipeline's
+ * robustness; without it such a draw is not valid). The Malloc Vertex job
+ * has no index buffer size and the reads would fault: the draw takes the
+ * indices that are in the range, and one that starts past it draws
+ * nothing. */
+static void __attribute__((noinline))
+draw_clamped(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
+{
+   const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   const uint64_t first = (uint64_t)di->first_index * d->ib.index_size;
+   if (!d->ib.index_size || first >= d->ib.size)
+      return;
+   struct mali_draw_info c = *di;
+   c.count = (uint32_t)((d->ib.size - first) / d->ib.index_size);
+   draw(cmd, &c);
+}
+
 static void
 draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 {
@@ -402,6 +422,11 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       return;
    if (mali_gfx_discards(cmd))
       return;
+   if (unlikely(d->pipeline->bind.robust_indices) && di->indexed &&
+       ((uint64_t)di->first_index + di->count) * d->ib.index_size > d->ib.size) {
+      draw_clamped(cmd, di);
+      return;
+   }
 
    if (!prepare_draw(cmd, di)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -515,6 +540,7 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
       .indexed = call->indexed,
       .index_shift = call->indexed ? util_logbase2(d->ib.index_size) : 0,
       .indices = call->indexed ? d->ib.addr : 0,
+      .index_elems = call->indexed ? (uint32_t)(d->ib.size / d->ib.index_size) : 0,
       .job = job.gpu,
    };
 

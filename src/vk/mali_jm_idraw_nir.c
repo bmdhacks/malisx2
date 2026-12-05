@@ -195,7 +195,14 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
    nir_builder b = init_shader(dev, "mali_meta_indirect_draw", 1);
    nir_def *rec = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .base = 0, .range = 8);
    nir_def *indexed = nir_ine_imm(&b, REC32(&b, rec, indexed), 0);
-   const struct idraw_params p = load_params(&b, rec, indexed);
+   struct idraw_params p = load_params(&b, rec, indexed);
+
+   /* The job has no index buffer size: indices past the end of the bound
+    * range are not read, and a draw that starts past it draws nothing
+    * (as the direct draw, mali_jm_cmd_draw.c). */
+   nir_def *elems = REC32(&b, rec, index_elems);
+   p.draws = nir_iand(&b, p.draws, nir_ior(&b, nir_inot(&b, indexed), nir_ult(&b, p.first, elems)));
+   p.count = nir_bcsel(&b, indexed, nir_umin(&b, p.count, nir_isub(&b, elems, p.first)), p.count);
 
    nir_def *job = REC64(&b, rec, job);
    set_job_type(&b, job, p.draws, MALI_JOB_TYPE_MALLOC_VERTEX);

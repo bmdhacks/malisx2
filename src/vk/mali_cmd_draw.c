@@ -275,8 +275,12 @@ draw_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    poly_vertex_params_set_draw(&vp, verts, inst);
    vp.output_buffer = vout.gpu;
    if (di->indexed) {
+      /* An index buffer that ends before the first index: the out-of-range
+       * loads read the first element (poly_load_index), so point it at the
+       * sink, which reads zero (libpoly's poly_index_buffer). */
       const uint32_t isz = d->ib.index_size;
-      vp.index_buffer = d->ib.addr + (uint64_t)di->first_index * isz;
+      vp.index_buffer = poly_index_buffer(d->ib.addr, d->ib.size / isz, di->first_index, isz,
+                                          PAN_SHADER_OOB_ADDRESS);
       vp.index_size_B = isz;
       vp.index_buffer_range_el = poly_index_buffer_range_el(d->ib.size / isz, di->first_index);
    }
@@ -565,8 +569,12 @@ draw_tess(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    poly_vertex_params_set_draw(&vp, verts, inst);
    vp.output_buffer = vout.gpu;
    if (di->indexed) {
+      /* An index buffer that ends before the first index: the out-of-range
+       * loads read the first element (poly_load_index), so point it at the
+       * sink, which reads zero (libpoly's poly_index_buffer). */
       const uint32_t isz = d->ib.index_size;
-      vp.index_buffer = d->ib.addr + (uint64_t)di->first_index * isz;
+      vp.index_buffer = poly_index_buffer(d->ib.addr, d->ib.size / isz, di->first_index, isz,
+                                          PAN_SHADER_OOB_ADDRESS);
       vp.index_size_B = isz;
       vp.index_buffer_range_el = poly_index_buffer_range_el(d->ib.size / isz, di->first_index);
    }

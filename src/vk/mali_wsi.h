@@ -236,6 +236,11 @@ VkResult mali_android_bind_native_buffer(struct mali_device *dev, struct mali_im
  * dedicated image, which is laid out from the buffer here. */
 VkResult mali_android_import_ahb(struct mali_device *dev, const struct AHardwareBuffer *ahb,
                                  struct mali_image *image, int *fd, uint64_t *size);
+/* A new AHardwareBuffer for memory allocated for export: one the dedicated
+ * image can be imported from (linear, no-AFBC usage), or a BLOB of size
+ * bytes without an image. *out holds the one reference. */
+VkResult mali_android_alloc_ahb(struct mali_device *dev, const struct mali_image *image,
+                                uint64_t size, struct AHardwareBuffer **out);
 /* AHardwareBuffer_acquire or _release. */
 void mali_android_ahb_ref(struct AHardwareBuffer *ahb, bool acquire);
 #endif

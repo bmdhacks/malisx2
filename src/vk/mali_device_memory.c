@@ -165,8 +165,8 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    /*
     * An AHardwareBuffer: a BLOB as a buffer's memory, another format as a
-    * dedicated image's (laid out from the buffer, mali_android.c). Imported
-    * as its dma-buf, by
+    * dedicated image's (laid out from the buffer, mali_android.c), and for
+    * export a new buffer allocated here first. Imported as its dma-buf, by
     * the same path as an fd import. The chain is rebuilt without the AHB
     * structs before the runtime's memory object sees it (its AHB code is
     * not built: ANDROID_API_LEVEL is undefined), keeping the dedicated
@@ -176,21 +176,36 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkImportAndroidHardwareBufferInfoANDROID *ahb_info =
       __vk_find_struct((void *)pAllocateInfo->pNext,
                        VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID);
-   if (ahb_info) {
+   const VkExportMemoryAllocateInfo *ahb_export =
+      vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
+   if (ahb_export && !(ahb_export->handleTypes &
+                       VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID))
+      ahb_export = NULL;
+   if (ahb_info || ahb_export) {
       const VkMemoryDedicatedAllocateInfo *d =
          vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
       const VkMemoryAllocateFlagsInfo *fl =
          vk_find_struct_const(pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
       struct mali_image *image =
          d && d->image != VK_NULL_HANDLE ? mali_image_from_handle(d->image) : NULL;
-      struct AHardwareBuffer *ahb = ahb_info->buffer;
-      int fd = -1;
-      uint64_t size = 0;
-      VkResult r = mali_android_import_ahb(dev, ahb, image, &fd, &size);
+      struct AHardwareBuffer *ahb = ahb_info ? ahb_info->buffer : NULL;
+      VkResult r = VK_SUCCESS;
+      if (!ahb)
+         r = mali_android_alloc_ahb(dev, image, pAllocateInfo->allocationSize, &ahb);
       if (r != VK_SUCCESS)
          return r;
-      /* The memory holds a reference of its own on the buffer. */
-      mali_android_ahb_ref(ahb, true);
+      int fd = -1;
+      uint64_t size = 0;
+      r = mali_android_import_ahb(dev, ahb, image, &fd, &size);
+      if (r != VK_SUCCESS) {
+         if (!ahb_info)
+            mali_android_ahb_ref(ahb, false);
+         return r;
+      }
+      /* The memory holds a reference: the new buffer's own, or one more on
+       * the application's. */
+      if (ahb_info)
+         mali_android_ahb_ref(ahb, true);
       VkImportMemoryFdInfoKHR fdi = {
          .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
          .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = fd};
@@ -210,7 +225,9 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
       }
       VkMemoryAllocateInfo ai = *pAllocateInfo;
       ai.pNext = &fdi;
-      /* An image buffer's memory is the whole buffer. */
+      /* An image buffer's memory is the whole buffer, whatever the
+       * application asked (0 for an export: an AHB image has no memory
+       * requirements before it is bound). */
       if (image || !ai.allocationSize)
          ai.allocationSize = size;
       r = mali_AllocateMemory(_device, &ai, pAllocator, pMem);

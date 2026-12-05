@@ -267,17 +267,19 @@ mali_QueueSignalReleaseImageANDROID(VkQueue _queue, uint32_t waitSemaphoreCount,
  * image is laid out from the buffer, linear with gralloc's stride
  * (mali_wsi_ahb_image_layout), and its dma-buf imported the same way.
  * Compressed (AFBC) buffers, YUV and implementation-defined formats are
- * refused. Memory is not allocated for export; imported memory exports
- * the buffer it came from.
+ * refused. Export allocates a buffer with gralloc's no-AFBC usage, as for
+ * swapchain buffers, so it is one we can import.
  *
  * libnativewindow's functions are looked up, not linked: the driver links
  * nothing of Android's beyond libc and liblog.
  */
 typedef void (*mali_ahb_describe_fn)(const AHardwareBuffer *, AHardwareBuffer_Desc *);
 typedef const native_handle_t *(*mali_ahb_handle_fn)(const AHardwareBuffer *);
+typedef int (*mali_ahb_allocate_fn)(const AHardwareBuffer_Desc *, AHardwareBuffer **);
 typedef void (*mali_ahb_ref_fn)(AHardwareBuffer *);
 static mali_ahb_describe_fn ahb_describe;
 static mali_ahb_handle_fn ahb_handle;
+static mali_ahb_allocate_fn ahb_allocate;
 static mali_ahb_ref_fn ahb_acquire, ahb_release;
 
 static void
@@ -288,6 +290,7 @@ ahb_lookup(void)
       return;
    ahb_describe = (mali_ahb_describe_fn)dlsym(lib, "AHardwareBuffer_describe");
    ahb_handle = (mali_ahb_handle_fn)dlsym(lib, "AHardwareBuffer_getNativeHandle");
+   ahb_allocate = (mali_ahb_allocate_fn)dlsym(lib, "AHardwareBuffer_allocate");
    ahb_acquire = (mali_ahb_ref_fn)dlsym(lib, "AHardwareBuffer_acquire");
    ahb_release = (mali_ahb_ref_fn)dlsym(lib, "AHardwareBuffer_release");
 }
@@ -297,7 +300,7 @@ ahb_api(struct mali_device *dev)
 {
    static util_once_flag once = UTIL_ONCE_FLAG_INIT;
    util_call_once(&once, ahb_lookup);
-   if (!ahb_describe || !ahb_handle || !ahb_acquire || !ahb_release)
+   if (!ahb_describe || !ahb_handle || !ahb_allocate || !ahb_acquire || !ahb_release)
       return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                        "libnativewindow's AHardwareBuffer functions not found");
    return VK_SUCCESS;
@@ -371,11 +374,82 @@ mali_android_import_ahb(struct mali_device *dev, const struct AHardwareBuffer *a
                                "cannot duplicate the hardware buffer's fd");
 }
 
+VkResult
+mali_android_alloc_ahb(struct mali_device *dev, const struct mali_image *image, uint64_t size,
+                       struct AHardwareBuffer **out)
+{
+   struct mali_physical_device *pdev = mali_device_physical(dev);
+   VkResult result = ahb_api(dev);
+   if (result != VK_SUCCESS)
+      return result;
+
+   AHardwareBuffer_Desc a;
+   if (image) {
+      /* The usage equivalent to the image's (the spec's "AHardwareBuffer
+       * Usage Equivalence"; gralloc refuses some combinations, such as R8
+       * for sampling on the RG 476H, so nothing more is asked), plus the
+       * no-AFBC bits of swapchain buffers: a linear buffer, which the
+       * import takes. */
+      uint64_t consumer, producer;
+      const uint32_t format = mali_ahb_format(image->vk.format);
+      if (!format || image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.mip_levels != 1 ||
+          image->vk.samples != 1)
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "no hardware buffer for an image of format %d, type %d, %u level(s), "
+                          "%u sample(s)", image->vk.format, image->vk.image_type,
+                          image->vk.mip_levels, image->vk.samples);
+      result = mali_wsi_gralloc_usage(pdev, image->vk.format, image->vk.usage,
+                                      mali_wsi_swapchain_no_afbc(pdev->arch), &consumer,
+                                      &producer);
+      if (result != VK_SUCCESS)
+         return result;
+      const VkImageUsageFlags u = image->vk.usage;
+      uint64_t usage = 0;
+      if (u & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+         usage |= MALI_AHB_USAGE_GPU_SAMPLED_IMAGE;
+      if (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+         usage |= MALI_AHB_USAGE_GPU_FRAMEBUFFER;
+      if (u & VK_IMAGE_USAGE_STORAGE_BIT)
+         usage |= MALI_AHB_USAGE_GPU_DATA_BUFFER;
+      if (!usage)
+         usage = MALI_AHB_USAGE_GPU_SAMPLED_IMAGE;
+      /* consumer | producer is the no-AFBC bits and the two GPU bits. */
+      usage |= (consumer | producer) &
+               ~(MALI_AHB_USAGE_GPU_SAMPLED_IMAGE | MALI_AHB_USAGE_GPU_FRAMEBUFFER);
+      a = (AHardwareBuffer_Desc){
+         .width = image->vk.extent.width,
+         .height = image->vk.extent.height,
+         .layers = image->vk.array_layers,
+         .format = format,
+         .usage = usage,
+      };
+   } else {
+      if (!size || size > UINT32_MAX)
+         return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "no BLOB hardware buffer of %llu bytes", (unsigned long long)size);
+      a = (AHardwareBuffer_Desc){
+         .width = (uint32_t)size,
+         .height = 1,
+         .layers = 1,
+         .format = MALI_AHB_FORMAT_BLOB,
+         .usage = MALI_AHB_USAGE_GPU_DATA_BUFFER | MALI_AHB_USAGE_CPU_READ_OFTEN |
+                  MALI_AHB_USAGE_CPU_WRITE_OFTEN,
+      };
+   }
+   *out = NULL;
+   const int rc = ahb_allocate(&a, out);
+   if (rc || !*out)
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "AHardwareBuffer_allocate of %ux%ux%u, format %u, usage 0x%llx: %d",
+                       a.width, a.height, a.layers, a.format, (unsigned long long)a.usage, rc);
+   return VK_SUCCESS;
+}
+
 void
 mali_android_ahb_ref(struct AHardwareBuffer *ahb, bool acquire)
 {
-   /* Only called with a buffer that came through mali_android_import_ahb,
-    * so the functions were found. */
+   /* Only called with a buffer that came through mali_android_import_ahb
+    * or mali_android_alloc_ahb, so the functions were found. */
    if (acquire)
       ahb_acquire(ahb);
    else
@@ -499,7 +573,7 @@ mali_GetMemoryAndroidHardwareBufferANDROID(VkDevice _device,
    *pBuffer = NULL;
    if (!mem->ahb)
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "memory was not imported from a hardware buffer");
+                       "memory was not allocated for export as a hardware buffer");
    mali_android_ahb_ref(mem->ahb, true);
    *pBuffer = mem->ahb;
    return VK_SUCCESS;

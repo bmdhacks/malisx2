@@ -1389,43 +1389,54 @@ mali_gfx_update_dirty(struct mali_cmd_buffer *cmd, const struct mali_draw_info *
 
    mali_gfx_collect_dynamic_dirty(cmd);
 
-   /* The pass's provoking-vertex mode, at its first app draw and on v9
-    * and later at a draw whose pipeline needs a mode the pass has not
-    * fixed (mali_fb_provoking). Only an app draw reaches this: a
-    * full-screen draw (a clear, the in-pass primitive barrier) calls
-    * cmd_render_tiler directly (cmd_run_fullscreen says why it needs no
-    * mode). */
-   if (unlikely(d->dirty & MALI_GFX_DIRTY_PV) && !MALI_PER_ARCH(fb_provoking)(cmd))
-      return false;
+   /* One test for the draws that have something to do here beyond the
+    * usual (MALI_GFX_SLOW_*): a pipeline with dynamic state repacks its
+    * words; a geometry or tessellation pipeline puts its provoking-vertex
+    * mode where its lowering's system value reads it; the pass's first app
+    * draw sets the pass's provoking-vertex mode, and on v9 and later a draw
+    * that depends on the provoking vertex in a mode the pass has not fixed
+    * fixes it or splits the pass (mali_fb_provoking). Before
+    * cmd_render_tiler, which a split must precede. A pipeline without any
+    * of these, or whose flat mode is the one the pass fixed, costs the one
+    * test. Only an app draw reaches this: a full-screen draw (a clear,
+    * the in-pass primitive barrier) calls cmd_render_tiler directly
+    * (cmd_run_fullscreen says why it needs no mode). */
+   const struct mali_gfx_baked *dbk = NULL;
+   const uint32_t slow = bd->slow & d->slow_mask;
+   if (unlikely(slow)) {
+      if ((slow & MALI_GFX_SLOW_PV) && !MALI_PER_ARCH(fb_provoking)(cmd))
+         return false;
+      if (slow & MALI_GFX_SLOW_POLY)
+         cmd->vk.dynamic_graphics_state.rs.provoking_vertex = p->state.rs.provoking_vertex;
+      if (bd->dynamic) {
+         if (d->dirty & MALI_GFX_DIRTY_PIPELINE) {
+            const struct mali_gfx_pack_input in = {
+               .dyn = dyn,
+               .rp = &p->rp,
+               .vs = p->vs,
+               .fs = p->fs,
+               .view_mask = p->state.rp.view_mask,
+#if MALI_WITH_POLY && PAN_ARCH >= 10
+               .has_gs = p->gs != NULL,
+               .gs_prim = p->gs ? p->gs->info.mode : 0,
+               .has_tess = p->tess != NULL,
+               .tess_prim = !p->tess              ? 0
+                            : p->tess->points     ? MESA_PRIM_POINTS
+                            : p->tess->mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES
+                                                                      : MESA_PRIM_TRIANGLES,
+               .tess_ccw = p->tess && p->tess->ccw,
+#endif
+            };
+            d->dyn_baked.uses_dynamic_state = true;
+            MALI_PER_ARCH(gfx_pack_state)(&in, &d->dyn_baked);
+         }
+         dbk = &d->dyn_baked;
+      }
+   }
 
    if (!MALI_PER_ARCH(cmd_render_tiler)(cmd))
       return false;
 
-   const struct mali_gfx_baked *dbk = NULL;
-   if (unlikely(bd->dynamic)) {
-      if (d->dirty & MALI_GFX_DIRTY_PIPELINE) {
-         const struct mali_gfx_pack_input in = {
-            .dyn = dyn,
-            .rp = &p->rp,
-            .vs = p->vs,
-            .fs = p->fs,
-            .view_mask = p->state.rp.view_mask,
-#if MALI_WITH_POLY && PAN_ARCH >= 10
-            .has_gs = p->gs != NULL,
-            .gs_prim = p->gs ? p->gs->info.mode : 0,
-            .has_tess = p->tess != NULL,
-            .tess_prim = !p->tess              ? 0
-                         : p->tess->points     ? MESA_PRIM_POINTS
-                         : p->tess->mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES
-                                                                   : MESA_PRIM_TRIANGLES,
-            .tess_ccw = p->tess && p->tess->ccw,
-#endif
-         };
-         d->dyn_baked.uses_dynamic_state = true;
-         MALI_PER_ARCH(gfx_pack_state)(&in, &d->dyn_baked);
-      }
-      dbk = &d->dyn_baked;
-   }
    *dbk_out = dbk;
 
    if (d->first_vertex != di->vertex_offset && bd->vs_first_vertex)

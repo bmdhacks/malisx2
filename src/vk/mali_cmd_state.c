@@ -42,8 +42,6 @@ bind_static_state(struct vk_dynamic_graphics_state *dyn, const struct mali_graph
       BITSET_SET(dyn->set, MESA_VK_DYNAMIC_##STATE);                           \
    } while (0)
 
-   if (m & MALI_GFX_STATIC_PROVOKING)
-      dyn->rs.provoking_vertex = src->rs.provoking_vertex;
    if (m & MALI_GFX_STATIC_VIEWPORTS) {
       const uint32_t n = src->vp.viewport_count;
       if (dyn->vp.viewport_count != n ||
@@ -124,12 +122,6 @@ MALI_PER_ARCH(cmd_bind_graphics)(struct mali_cmd_buffer *cmd, struct mali_graphi
       d->dirty |= MALI_GFX_DIRTY_VS_SRT;
    if (!bd->fs_srt_key || bd->fs_srt_key != d->fs_srt_key)
       d->dirty |= MALI_GFX_DIRTY_FS_SRT;
-#if PAN_ARCH >= 9
-   /* A pipeline whose draws depend on the provoking vertex, in a mode the
-    * pass has not fixed (mali_fb_provoking). */
-   if (bd->pv_need && bd->pv_need != cmd->gfx.render.pv_need)
-      d->dirty |= MALI_GFX_DIRTY_PV;
-#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL

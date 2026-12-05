@@ -148,9 +148,6 @@ enum mali_gfx_static {
    MALI_GFX_STATIC_BLEND_CONSTANTS = 1u << 4,
    MALI_GFX_STATIC_LINE_WIDTH      = 1u << 5,
    MALI_GFX_STATIC_IAL             = 1u << 6,   /* input attachment map */
-   MALI_GFX_STATIC_PROVOKING       = 1u << 7,   /* rs.provoking_vertex, for the
-                                                 * geometry and tessellation
-                                                 * lowerings' system value */
 };
 
 /*
@@ -194,6 +191,7 @@ struct mali_gfx_bind {
     * reads a flat input or its vertex shader writes the layer, else 0
     * (mali_fb_provoking). Always 0 on v7, where each draw has its own bit. */
    uint8_t pv_need;
+   uint8_t slow;                  /* MALI_GFX_SLOW_*: dynamic, ANY, the flat mode */
    /* Copies of the static line width and input attachment map, when
     * static_mask has them. */
    float line_width;

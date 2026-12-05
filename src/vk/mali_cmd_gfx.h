@@ -181,6 +181,9 @@ struct mali_fb_target {
    enum pipe_format format;         /* colour: view format; Z/S: the plane's */
    enum mali_att_load load;
    bool store;
+   /* The store op is NONE (store is false): a pass split for the
+    * provoking vertex (mali_fb.c split_provoking) leaves it unstored. */
+   bool store_none;
    /* The frame shader writes this target: a load, or a clear that a
     * partly covered tile cannot do through the tile buffer. */
    bool preload;
@@ -351,12 +354,27 @@ enum mali_gfx_dirty {
    MALI_GFX_DIRTY_PASS     = 1u << 9,   /* TILER_CTX, TSD */
    MALI_GFX_DIRTY_OQ       = 1u << 10,  /* the occlusion query the draws count into */
    MALI_GFX_DIRTY_ALL      = (1u << 11) - 1,
-   /* Not in ALL: the next draw checks its pipeline's provoking-vertex mode
-    * against the pass's (mali_fb_provoking). Set when a pass begins, and
-    * on v9 and later when a pipeline is bound whose mode the pass has not
-    * taken yet. */
-   MALI_GFX_DIRTY_PV       = 1u << 11,
 };
+
+/*
+ * mali_gfx_bind::slow and mali_gfx_draw_state::slow_mask: a draw whose
+ * pipeline has a bit the mask has takes the slow part of
+ * mali_gfx_update_dirty, one test for all of them. DYNAMIC: the pipeline
+ * repacks its words from dynamic state (always in the mask). ANY: every
+ * pipeline; in the mask until the pass's first app draw sets the pass's
+ * provoking-vertex mode. FLAT_FIRST, FLAT_LAST: a pipeline whose draws
+ * depend on the provoking vertex (v9 and later), in that mode; in the
+ * mask while the pass has not fixed that mode (mali_fb_provoking). POLY:
+ * a pipeline with a geometry or tessellation stage, whose lowering reads
+ * the mode from the command buffer's state (always in the mask).
+ */
+#define MALI_GFX_SLOW_DYNAMIC    (1u << 0)
+#define MALI_GFX_SLOW_ANY        (1u << 1)
+#define MALI_GFX_SLOW_FLAT_FIRST (1u << 2)
+#define MALI_GFX_SLOW_FLAT_LAST  (1u << 3)
+#define MALI_GFX_SLOW_POLY       (1u << 4)
+#define MALI_GFX_SLOW_ALWAYS     (MALI_GFX_SLOW_DYNAMIC | MALI_GFX_SLOW_POLY)
+#define MALI_GFX_SLOW_PV         (MALI_GFX_SLOW_ANY | MALI_GFX_SLOW_FLAT_FIRST | MALI_GFX_SLOW_FLAT_LAST)
 
 /* mali_gfx_draw_state::dynoff_pending. */
 #define MALI_GFX_DYNOFF_VS_SRT (1u << 0)
@@ -367,6 +385,9 @@ enum mali_gfx_dirty {
 struct mali_gfx_draw_state {
    struct mali_graphics_pipeline *pipeline;
    uint32_t dirty;
+   /* MALI_GFX_SLOW_*: what sends a draw down the slow part of
+    * mali_gfx_update_dirty. Set by mali_fb_begin and mali_fb_provoking. */
+   uint32_t slow_mask;
 
    /* The occlusion query active (vkCmdBeginQuery) and not ended yet: the
     * GPU address of its counter, 0 when there is none, and whether it
@@ -516,13 +537,14 @@ MALI_PER_ARCH_DECL(bool, fb_begin,
 #define MALI_PV_LAST  2
 
 /*
- * MALI_GFX_DIRTY_PV, from the draw (mali_gfx_update_dirty): the first app
- * draw of the pass sets the pass's provoking-vertex mode from its
- * pipeline. On v9 and later the mode is one bit for the pass, and only a
- * draw whose fragment shader reads a flat input depends on it; the first
- * such draw fixes it, and one in the other mode ends the pass storing
- * every target and goes on in a new one that loads them, as a suspended
- * and resumed render pass instance does. False on allocation failure.
+ * From the draw (mali_gfx_update_dirty), when its pipeline has a
+ * MALI_GFX_SLOW_PV bit in the slow mask: the first app draw of the pass
+ * sets the pass's provoking-vertex mode from its pipeline. On v9 and later
+ * the mode is one bit for the pass, and only a draw whose fragment shader
+ * reads a flat input depends on it; the first such draw fixes it, and one
+ * in the other mode ends the pass storing every target and goes on in a
+ * new one that loads them, as a suspended and resumed render pass
+ * instance does. Updates the slow mask. False on allocation failure.
  */
 MALI_PER_ARCH_DECL(bool, fb_provoking, (struct mali_cmd_buffer *cmd));
 

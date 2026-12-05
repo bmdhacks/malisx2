@@ -330,18 +330,19 @@ pass_samples(const struct mali_render_desc *desc)
 /*
  * The pass's bounding box (the render area inside the framebuffer, grown
  * to AFBC superblocks when an AFBC target is stored) and which targets the
- * frame shaders preload. Reads r->desc and the tile size. True when some
+ * frame shaders preload. desc is r->desc or what it was copied from (the
+ * targets written are r->desc's); reads the tile size. True when some
  * target is preloaded.
  */
-static bool
-fb_bounds(struct mali_render_state *r)
+static ALWAYS_INLINE bool
+fb_bounds(struct mali_render_state *r, const struct mali_render_desc *desc)
 {
    /* Bounding box: the render area inside the framebuffer. */
-   const VkRect2D *a = &r->desc.area;
-   r->minx = MIN2((uint32_t)MAX2(a->offset.x, 0), r->desc.width - 1);
-   r->miny = MIN2((uint32_t)MAX2(a->offset.y, 0), r->desc.height - 1);
-   r->maxx = MIN2((uint32_t)MAX2(a->offset.x, 0) + a->extent.width, r->desc.width) - 1;
-   r->maxy = MIN2((uint32_t)MAX2(a->offset.y, 0) + a->extent.height, r->desc.height) - 1;
+   const VkRect2D *a = &desc->area;
+   r->minx = MIN2((uint32_t)MAX2(a->offset.x, 0), desc->width - 1);
+   r->miny = MIN2((uint32_t)MAX2(a->offset.y, 0), desc->height - 1);
+   r->maxx = MIN2((uint32_t)MAX2(a->offset.x, 0) + a->extent.width, desc->width) - 1;
+   r->maxy = MIN2((uint32_t)MAX2(a->offset.y, 0) + a->extent.height, desc->height) - 1;
    if (r->maxx < r->minx)
       r->maxx = r->minx;
    if (r->maxy < r->miny)
@@ -349,7 +350,7 @@ fb_bounds(struct mali_render_state *r)
 
    struct mali_fb_target *targets[10];
    unsigned n = 0;
-   for (unsigned i = 0; i < r->desc.rt_count; i++)
+   for (unsigned i = 0; i < desc->rt_count; i++)
       targets[n++] = &r->desc.rt[i];
    targets[n++] = &r->desc.z;
    targets[n++] = &r->desc.s;
@@ -382,13 +383,13 @@ fb_bounds(struct mali_render_state *r)
       th = MAX2(th, AFBC_BLOCK);
    }
    r->partial_tiles = (r->minx % tw) || (r->miny % th) ||
-                      ((r->maxx + 1) % tw && r->maxx + 1 != r->desc.width) ||
-                      ((r->maxy + 1) % th && r->maxy + 1 != r->desc.height);
+                      ((r->maxx + 1) % tw && r->maxx + 1 != desc->width) ||
+                      ((r->maxy + 1) % th && r->maxy + 1 != desc->height);
    if (afbc_store) {
       r->minx = ROUND_DOWN_TO(r->minx, AFBC_BLOCK);
       r->miny = ROUND_DOWN_TO(r->miny, AFBC_BLOCK);
-      r->maxx = MIN2(ALIGN_POT(r->maxx + 1, AFBC_BLOCK), r->desc.width) - 1;
-      r->maxy = MIN2(ALIGN_POT(r->maxy + 1, AFBC_BLOCK), r->desc.height) - 1;
+      r->maxx = MIN2(ALIGN_POT(r->maxx + 1, AFBC_BLOCK), desc->width) - 1;
+      r->maxy = MIN2(ALIGN_POT(r->maxy + 1, AFBC_BLOCK), desc->height) - 1;
    }
 
    bool any_preload = false;
@@ -425,13 +426,14 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
 
    select_tile_size(cmd, r);
 
-   const bool any_preload = fb_bounds(r);
+   const bool any_preload = fb_bounds(r, desc);
 
 #if MALI_PRELOAD_ZS_EARLY
    mali_cover_init(&r->cover, r->minx, r->miny, r->maxx, r->maxy);
 #endif
 
-   cmd->gfx.draw.dirty = MALI_GFX_DIRTY_ALL | MALI_GFX_DIRTY_PV;
+   cmd->gfx.draw.dirty = MALI_GFX_DIRTY_ALL;
+   cmd->gfx.draw.slow_mask = MALI_GFX_SLOW_ALWAYS | MALI_GFX_SLOW_PV;
    return any_preload;
 }
 
@@ -1256,8 +1258,7 @@ att_load(VkAttachmentLoadOp op)
 static bool
 att_store(const VkRenderingAttachmentInfo *att)
 {
-   return att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE &&
-          att->storeOp != VK_ATTACHMENT_STORE_OP_NONE;
+   return att->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
 }
 
 static void
@@ -1272,6 +1273,7 @@ set_target(struct mali_fb_target *t, const struct mali_image_view *view, unsigne
    t->format = format;
    t->load = att_load(att->loadOp);
    t->store = att_store(att);
+   t->store_none = att->storeOp == VK_ATTACHMENT_STORE_OP_NONE;
 }
 
 /*
@@ -1411,6 +1413,17 @@ set_pass_provoking(struct mali_cmd_buffer *cmd, bool first)
 }
 
 #if PAN_ARCH >= 9
+/* The pass's provoking-vertex mode is now need (MALI_PV_*): only a draw
+ * that depends on the other mode still takes the slow path for it. */
+static void
+fix_provoking(struct mali_cmd_buffer *cmd, uint8_t need)
+{
+   cmd->gfx.render.pv_need = need;
+   cmd->gfx.draw.slow_mask = MALI_GFX_SLOW_ALWAYS | (need == MALI_PV_FIRST
+                                                         ? MALI_GFX_SLOW_FLAT_LAST
+                                                         : MALI_GFX_SLOW_FLAT_FIRST);
+}
+
 /*
  * A draw in the other provoking-vertex mode than the pass fixed: the pass
  * ends here and goes on in a new one, as if the application had suspended
@@ -1418,10 +1431,14 @@ set_pass_provoking(struct mali_cmd_buffer *cmd, bool first)
  * whatever its store op, since the draws after it test against it and
  * blend into it; the second part loads every target and keeps the store
  * ops and the resolves (cmd->gfx.resolve, done at vkCmdEndRendering) of
- * the instance. A store op of NONE has no store at all here (att_store),
- * so an attachment the first part loaded as DONT_CARE (load op DONT_CARE
- * or NONE) and the instance never writes has the tile buffer's undefined
- * contents written over it in the render area.
+ * the instance. A target whose store op is NONE and that nothing else
+ * stores (a resolve does) is the exception. Such an attachment is mostly
+ * one the pass does not write, such as a read-only depth attachment, and
+ * storing it would write the tile buffer's undefined contents over the
+ * image where its load op left it undefined (DONT_CARE or NONE). The
+ * first part leaves it unstored and the second part loads or clears it
+ * again by its own load op; writes the pass does make to it are lost at
+ * the split.
  *
  * The cost is one store and one load of every target over the render area
  * per switch. Gallium's panfrost driver does the same on v9 and later (it
@@ -1437,15 +1454,22 @@ split_provoking(struct mali_cmd_buffer *cmd, uint8_t need)
    VkCommandBuffer commandBuffer = vk_command_buffer_to_handle(&cmd->vk);
    struct mali_render_desc next = r->desc;
 
-   struct mali_fb_target *ts[10];
+   struct mali_fb_target *ts[10], *ns[10];
    unsigned n = 0;
-   for (unsigned i = 0; i < r->desc.rt_count; i++)
-      ts[n++] = &r->desc.rt[i];
-   ts[n++] = &r->desc.z;
-   ts[n++] = &r->desc.s;
+   for (unsigned i = 0; i < r->desc.rt_count; i++) {
+      ts[n] = &r->desc.rt[i];
+      ns[n++] = &next.rt[i];
+   }
+   ts[n] = &r->desc.z;
+   ns[n++] = &next.z;
+   ts[n] = &r->desc.s;
+   ns[n++] = &next.s;
    bool afbc_store = false;
    for (unsigned i = 0; i < n; i++) {
-      if (!ts[i]->image || ts[i]->store)
+      if (!ts[i]->image || (ts[i]->store_none && !ts[i]->store))
+         continue;
+      ns[i]->load = MALI_ATT_LOAD_LOAD;
+      if (ts[i]->store)
          continue;
       ts[i]->store = true;
       afbc_store |= target_is_afbc(ts[i]);
@@ -1455,31 +1479,22 @@ split_provoking(struct mali_cmd_buffer *cmd, uint8_t need)
     * not have at the start goes without the barrier fb_begin's callers put
     * in front of preloads: a store op of DONT_CARE on an AFBC target whose
     * tiles are smaller than a superblock, with a render area that is not
-    * superblock-aligned. */
+    * superblock-aligned, in a pass that preloaded nothing at its start. */
    if (afbc_store) {
       const struct mali_cover cover = r->cover;
-      fb_bounds(r);
+      fb_bounds(r, &r->desc);
       r->cover = cover;
    }
    MALI_PER_ARCH(cmd_render_end)(cmd);
    if (vk_command_buffer_has_error(&cmd->vk))
       return false;
 
-   for (unsigned i = 0; i < next.rt_count; i++) {
-      if (next.rt[i].image)
-         next.rt[i].load = MALI_ATT_LOAD_LOAD;
-   }
-   if (next.z.image)
-      next.z.load = MALI_ATT_LOAD_LOAD;
-   if (next.s.image)
-      next.s.load = MALI_ATT_LOAD_LOAD;
    resume_barrier(commandBuffer);
    MALI_PER_ARCH(cmd_render_begin)(cmd, &next);
 
    r->pv_set = true;
-   r->pv_need = need;
    r->first_provoking_vertex = need == MALI_PV_FIRST;
-   cmd->gfx.draw.dirty &= ~MALI_GFX_DIRTY_PV;
+   fix_provoking(cmd, need);
    return !vk_command_buffer_has_error(&cmd->vk);
 }
 #endif
@@ -1490,12 +1505,12 @@ MALI_PER_ARCH(fb_provoking)(struct mali_cmd_buffer *cmd)
    struct mali_render_state *r = &cmd->gfx.render;
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
    const struct mali_graphics_pipeline *p = d->pipeline;
-   d->dirty &= ~MALI_GFX_DIRTY_PV;
 
    /* The pass's first app draw: the mode of its pipeline, whether or not
     * its draws depend on it. */
    if (!r->pv_set) {
       r->pv_set = true;
+      d->slow_mask &= ~MALI_GFX_SLOW_ANY;
       set_pass_provoking(cmd, p->state.rs.provoking_vertex !=
                                  VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
    }
@@ -1506,7 +1521,7 @@ MALI_PER_ARCH(fb_provoking)(struct mali_cmd_buffer *cmd)
       return true;
    if (!r->pv_need) {
       /* No draw of the pass depends on the mode yet: this one fixes it. */
-      r->pv_need = need;
+      fix_provoking(cmd, need);
       set_pass_provoking(cmd, need == MALI_PV_FIRST);
       return true;
    }

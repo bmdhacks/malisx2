@@ -919,6 +919,16 @@ fill_bind(struct mali_device *dev, struct mali_graphics_pipeline *p)
                        ? MALI_PV_LAST
                        : MALI_PV_FIRST;
 #endif
+   /* The geometry and tessellation lowerings order their primitives'
+    * vertices by the provoking-vertex mode, a system value taken from the
+    * command buffer's state (mali_gfx_fill_sysvals), which a pipeline
+    * without dynamic state does not copy at bind: MALI_GFX_SLOW_POLY has
+    * the draw copy it. */
+   bd->slow = MALI_GFX_SLOW_ANY | (bd->dynamic ? MALI_GFX_SLOW_DYNAMIC : 0) |
+              (p->gs || p->tess ? MALI_GFX_SLOW_POLY : 0) |
+              (bd->pv_need == MALI_PV_FIRST  ? MALI_GFX_SLOW_FLAT_FIRST
+               : bd->pv_need == MALI_PV_LAST ? MALI_GFX_SLOW_FLAT_LAST
+                                             : 0);
    bd->vs_sets = stage_sets(p->vs);
    bd->vs_first_vertex =
       BITSET_TEST(p->vs->fau.used_sysvals,
@@ -946,12 +956,6 @@ fill_bind(struct mali_device *dev, struct mali_graphics_pipeline *p)
       bd->static_mask |= MALI_GFX_STATIC_LINE_WIDTH;
    if (BITSET_TEST(set, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP))
       bd->static_mask |= MALI_GFX_STATIC_IAL;
-   /* The geometry and tessellation lowerings order their primitives'
-    * vertices by the mode, a system value taken from the command buffer's
-    * state (mali_gfx_fill_sysvals); pipelines in different modes may share
-    * a pass. */
-   if (p->gs || p->tess)
-      bd->static_mask |= MALI_GFX_STATIC_PROVOKING;
 
    bd->line_width = p->state.rs.line.width;
    bd->ial = p->state.ial;

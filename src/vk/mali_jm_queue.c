@@ -1116,7 +1116,8 @@ build_submit(struct mali_device *dev, struct vk_queue_submit *submit, mali_jm_re
  * SIMULTANEOUS_USE command buffer may not have (one job chain cannot run
  * twice at once, so such submissions run one after the other), then
  * restore the words the GPU wrote (mali_jm_cmd_prepare_submit). With
- * dev->lock held; drops it while waiting.
+ * dev->lock held; drops it while waiting. A command buffer appears once
+ * in a submission (queue_submit splits it).
  */
 static VkResult
 prepare_command_buffers(struct mali_device *dev, struct vk_queue_submit *submit)
@@ -1129,12 +1130,6 @@ prepare_command_buffers(struct mali_device *dev, struct vk_queue_submit *submit)
          container_of(submit->command_buffers[c], struct mali_cmd_buffer, vk);
       if (!cmd->jm.resubmit)
          continue;
-      for (uint32_t d = 0; d < c; d++) {
-         if (submit->command_buffers[d] == submit->command_buffers[c])
-            return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                             "a command buffer twice in one submission (SIMULTANEOUS_USE) "
-                             "is not supported on the job manager");
-      }
       if (!cmd->jm.submitted)
          continue;
       const int64_t start = os_time_get_nano();
@@ -1151,8 +1146,8 @@ prepare_command_buffers(struct mali_device *dev, struct vk_queue_submit *submit)
    return VK_SUCCESS;
 }
 
-VkResult
-MALI_PER_ARCH(queue_submit)(struct vk_queue *vkq, struct vk_queue_submit *submit)
+static VkResult
+submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
 {
    struct mali_device *dev = container_of(vkq->base.device, struct mali_device, vk);
    struct mali_jm_device *jd = dev->jm;
@@ -1278,72 +1273,55 @@ MALI_PER_ARCH(queue_submit)(struct vk_queue *vkq, struct vk_queue_submit *submit
    return result;
 }
 
-/* ---------------------------------------------------------------------- */
-/* vkQueueSubmit: what the job manager cannot submit, refused up front    */
+/*
+ * The index of the first command buffer of the submission that an earlier
+ * one repeats, 0 if none does. Only a command buffer that may run again
+ * (not ONE_TIME_SUBMIT) can be repeated.
+ */
+static uint32_t
+first_repeat(const struct vk_queue_submit *submit)
+{
+   for (uint32_t c = 1; c < submit->command_buffer_count; c++) {
+      const struct mali_cmd_buffer *cmd =
+         container_of(submit->command_buffers[c], struct mali_cmd_buffer, vk);
+      if (!cmd->jm.resubmit)
+         continue;
+      for (uint32_t d = 0; d < c; d++) {
+         if (submit->command_buffers[d] == submit->command_buffers[c])
+            return c;
+      }
+   }
+   return 0;
+}
 
 /*
- * A command buffer may not appear twice in one submission: one job chain
- * cannot run it twice at once (prepare_command_buffers waits for a command
- * buffer's *earlier submissions*, not for the earlier occurrence in the
- * same one). The check lives here rather than in prepare_command_buffers
- * because with a timeline semaphore type the device runs in Mesa's emulated
- * timeline mode: vkQueueSubmit defers the submission and the queue hands it
- * to MALI_PER_ARCH(queue_submit) on the flush at the end of the same call
- * (vk_queue.c), where an error is fatal and sets the device lost. This one
- * is the application's to see.
+ * A command buffer twice in one submission: SIMULTANEOUS_USE in one
+ * VkSubmitInfo, or the same command buffer in two that the runtime merged
+ * into one submission. One job chain cannot run twice at once, so the
+ * submission is split before the repeat: the first part takes the waits,
+ * the rest the signals, and the second run waits for the first as a
+ * resubmitted command buffer does (prepare_command_buffers).
  */
-static VkResult
-check_repeated_command_buffer(struct vk_queue *queue, uint32_t count,
-                              const VkCommandBuffer *command_buffers)
+VkResult
+MALI_PER_ARCH(queue_submit)(struct vk_queue *vkq, struct vk_queue_submit *submit)
 {
-   for (uint32_t i = 0; i < count; i++) {
-      for (uint32_t j = 0; j < i; j++) {
-         if (command_buffers[i] == command_buffers[j])
-            return vk_errorf(queue, VK_ERROR_FEATURE_NOT_PRESENT,
-                             "a command buffer twice in one submission (SIMULTANEOUS_USE) "
-                             "is not supported on the job manager");
-      }
-   }
-   return VK_SUCCESS;
-}
+   const uint32_t split = first_repeat(submit);
+   if (likely(!split))
+      return submit_part(vkq, submit);
 
-VKAPI_ATTR VkResult VKAPI_CALL
-MALI_PER_ARCH(QueueSubmit)(VkQueue _queue, uint32_t submitCount,
-                           const VkSubmitInfo *pSubmits, VkFence fence)
-{
-   VK_FROM_HANDLE(vk_queue, queue, _queue);
-   for (uint32_t i = 0; i < submitCount; i++) {
-      const VkResult result =
-         check_repeated_command_buffer(queue, pSubmits[i].commandBufferCount,
-                                       pSubmits[i].pCommandBuffers);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-   return vk_common_QueueSubmit(_queue, submitCount, pSubmits, fence);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-MALI_PER_ARCH(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
-                            const VkSubmitInfo2 *pSubmits, VkFence fence)
-{
-   VK_FROM_HANDLE(vk_queue, queue, _queue);
-   VkCommandBuffer command_buffers[8];
-   for (uint32_t i = 0; i < submitCount; i++) {
-      const uint32_t count = pSubmits[i].commandBufferInfoCount;
-      if (count > ARRAY_SIZE(command_buffers)) {
-         /* The submissions we accept are a handful of buffers; a larger one
-          * goes through unchecked (the check in prepare_command_buffers
-          * still refuses the repeat, as a fatal error). */
-         continue;
-      }
-      for (uint32_t c = 0; c < count; c++)
-         command_buffers[c] = pSubmits[i].pCommandBufferInfos[c].commandBuffer;
-      const VkResult result =
-         check_repeated_command_buffer(queue, count, command_buffers);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-   return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, fence);
+   struct vk_queue_submit head = *submit;
+   head.command_buffer_count = split;
+   head.signal_count = 0;
+   head.signals = NULL;
+   const VkResult result = submit_part(vkq, &head);
+   if (result != VK_SUCCESS)
+      return result;
+   struct vk_queue_submit tail = *submit;
+   tail.wait_count = 0;
+   tail.waits = NULL;
+   tail.command_buffer_count -= split;
+   tail.command_buffers += split;
+   return MALI_PER_ARCH(queue_submit)(vkq, &tail);
 }
 
 /* ---------------------------------------------------------------------- */

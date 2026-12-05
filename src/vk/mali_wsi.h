@@ -18,6 +18,7 @@
 
 #include "vulkan/vulkan_core.h"
 
+struct AHardwareBuffer;
 struct mali_device;
 struct mali_image;
 struct mali_physical_device;
@@ -29,6 +30,81 @@ struct mali_queue;
 #define MALI_GRALLOC_USAGE_HW_RENDER  0x200ull  /* GPU_RENDER_TARGET (producer) */
 
 #define MALI_GRALLOC_USAGE_CPU_READ_RARELY 0x2ull
+
+/* AHardwareBuffer formats and usage bits (the NDK's
+ * android/hardware_buffer.h; the usage bits are gralloc's). */
+#define MALI_AHB_FORMAT_R8G8B8A8_UNORM     0x01
+#define MALI_AHB_FORMAT_R8G8B8X8_UNORM     0x02
+#define MALI_AHB_FORMAT_R8G8B8_UNORM       0x03
+#define MALI_AHB_FORMAT_R5G6B5_UNORM       0x04
+#define MALI_AHB_FORMAT_B8G8R8A8_UNORM     0x05
+#define MALI_AHB_FORMAT_R16G16B16A16_FLOAT 0x16
+#define MALI_AHB_FORMAT_BLOB               0x21
+#define MALI_AHB_FORMAT_R10G10B10A2_UNORM  0x2b
+#define MALI_AHB_FORMAT_R8_UNORM           0x38
+#define MALI_AHB_FORMAT_R16_UINT           0x39
+#define MALI_AHB_FORMAT_R16G16_UINT        0x3a
+
+#define MALI_AHB_USAGE_CPU_READ_OFTEN     0x3ull
+#define MALI_AHB_USAGE_CPU_WRITE_OFTEN    0x30ull
+#define MALI_AHB_USAGE_GPU_SAMPLED_IMAGE  0x100ull
+#define MALI_AHB_USAGE_GPU_FRAMEBUFFER    0x200ull
+#define MALI_AHB_USAGE_GPU_DATA_BUFFER    0x1000000ull
+
+/*
+ * The Vulkan format of an AHardwareBuffer format, by the spec's
+ * "AHardwareBuffer Format Equivalence" table, for the colour formats this
+ * driver imports (VK_FORMAT_UNDEFINED for the rest: depth and stencil,
+ * YUV, implementation-defined and vendor formats), and the reverse
+ * (0 for a format without an equivalent).
+ */
+VkFormat mali_ahb_vk_format(uint32_t ahb_format);
+uint32_t mali_ahb_format(VkFormat format);
+
+/*
+ * An AHardwareBuffer as AHardwareBuffer_describe and its native handle
+ * describe it: the handle is read as ints (version, numFds, numInts, then
+ * the fds and the ints), stride is in pixels (0 when gralloc does not say)
+ * and the fds belong to the buffer.
+ */
+struct mali_ahb_desc {
+   uint32_t format;          /* MALI_AHB_FORMAT_* or another AHB format */
+   uint32_t width, height, layers;
+   uint32_t stride;
+   uint64_t usage;
+   const int *handle;
+};
+
+/*
+ * What the driver reads from the gralloc handle of an image buffer: the
+ * dma-buf fd, the row pitch in bytes and the layout. The handle is
+ * recognised as one of the Arm gralloc layouts this driver has seen (its
+ * fd and int counts, the Arm magic at the expected place); for another,
+ * name is NULL, the fd is the first dma-buf at least `wanted` bytes big and
+ * the layout is taken to be linear only if the buffer is no bigger than
+ * that (an AFBC buffer is always bigger than its rows).
+ */
+struct mali_ahb_layout {
+   const char *name;         /* the handle layout, for the log */
+   int fd;                   /* -1: none found */
+   uint32_t row_stride;      /* bytes, 0 if the handle does not say */
+   uint32_t modifiers;       /* Arm gralloc format modifier bits (16..31) */
+   bool compressed;          /* not linear (AFBC or another modifier) */
+};
+void mali_ahb_handle_layout(const struct mali_ahb_desc *d, uint64_t wanted,
+                            struct mali_ahb_layout *out);
+
+/*
+ * Lay out an image created for AHardwareBuffer memory (it is bound to that
+ * memory by a dedicated allocation) from the buffer: linear, with the
+ * buffer's row stride, layers back to back. The image's format, size and
+ * layers must match the buffer's, with one level and one sample.
+ * VK_ERROR_INVALID_EXTERNAL_HANDLE, with a log line, for a buffer that
+ * cannot be read so (an AFBC buffer, a stride the GPU cannot take, no
+ * stride at all). *fd is the buffer's dma-buf (the handle's; not a dup).
+ */
+VkResult mali_wsi_ahb_image_layout(struct mali_device *dev, struct mali_image *image,
+                                   const struct mali_ahb_desc *d, int *fd);
 
 /*
  * The usage bits that keep gralloc from choosing AFBC for a swapchain
@@ -154,10 +230,14 @@ VkResult mali_wsi_release(struct mali_queue *queue, uint32_t count,
 VkResult mali_android_bind_native_buffer(struct mali_device *dev, struct mali_image *image,
                                          const VkNativeBufferANDROID *nb,
                                          const VkAllocationCallbacks *alloc);
-/* A BLOB AHardwareBuffer's dma-buf, duplicated into *fd (mali_android.c):
- * its memory is imported as a dma-buf's. */
+/* An AHardwareBuffer's dma-buf, duplicated into *fd, and its size in bytes
+ * (mali_android.c): its memory is imported as a dma-buf's. A BLOB is a
+ * buffer's memory (image NULL); another format is the memory of the
+ * dedicated image, which is laid out from the buffer here. */
 VkResult mali_android_import_ahb(struct mali_device *dev, const struct AHardwareBuffer *ahb,
-                                 int *fd);
+                                 struct mali_image *image, int *fd, uint64_t *size);
+/* AHardwareBuffer_acquire or _release. */
+void mali_android_ahb_ref(struct AHardwareBuffer *ahb, bool acquire);
 #endif
 
 #endif

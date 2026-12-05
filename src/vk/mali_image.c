@@ -284,7 +284,9 @@ image_layout(struct mali_device *dev, struct mali_image *image,
    struct mali_physical_device *pdev = mali_device_physical(dev);
 
    /* Swapchain images (VkNativeBufferANDROID) are laid out here and bound
-    * by vkCreateImage; AHB images are not supported. DRM format modifier tiling
+    * by vkCreateImage; AHB images are laid out again from the buffer when
+    * their dedicated memory is imported or exported (mali_device_memory.c).
+    * DRM format modifier tiling
     * takes DRM_FORMAT_MOD_LINEAR from a list, or explicitly with the
     * exporter's row stride and offset for one plane (the WSI layer's
     * imports). */
@@ -441,10 +443,13 @@ image_requirements(const struct mali_image *image, VkMemoryRequirements2 *pMemor
    vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {
       switch (stype) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
-         /* Only AHB images need a dedicated allocation. */
+         /* Only AHB images need a dedicated allocation: their layout comes
+          * from the buffer (mali_wsi_ahb_image_layout). */
          VkMemoryDedicatedRequirements *d = ext;
-         d->prefersDedicatedAllocation = VK_FALSE;
-         d->requiresDedicatedAllocation = VK_FALSE;
+         const bool ahb = image->vk.external_handle_types &
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+         d->prefersDedicatedAllocation = ahb;
+         d->requiresDedicatedAllocation = ahb;
          break;
       }
       default:

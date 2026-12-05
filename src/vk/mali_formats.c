@@ -305,11 +305,11 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    /*
     * Two external handle types:
     *
-    * - Android's hardware buffer, only for what the Android loader asks
-    *   before it allocates swapchain buffers: their gralloc usage
-    *   (mali_wsi_ahb_usage). The image itself is created with a
-    *   VkNativeBufferANDROID, not by importing the hardware buffer, so
-    *   nothing is importable or exportable.
+    * - Android's hardware buffer: the gralloc usage (mali_wsi_ahb_usage),
+    *   which the Android loader asks before it allocates swapchain
+    *   buffers, and for a format with an AHardwareBuffer equivalent
+    *   (mali_ahb_format) import of a dedicated image's memory: a linear
+    *   buffer, laid out from the buffer (mali_android.c).
     * - dma-buf (not on Android), importable into a 2D linear image (linear
     *   tiling or DRM_FORMAT_MOD_LINEAR), not exportable: we cannot allocate
     *   memory another process can open.
@@ -357,7 +357,14 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES: {
          VkExternalImageFormatProperties *e = ext;
          e->externalMemoryProperties = (VkExternalMemoryProperties){
-            .externalMemoryFeatures = dmabuf ? VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT : 0,
+            .externalMemoryFeatures =
+               dmabuf ? VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT :
+               ahb && mali_ahb_format(pInfo->format) ?
+                        VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
+                           VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT :
+                        0,
+            .exportFromImportedHandleTypes =
+               ahb && mali_ahb_format(pInfo->format) ? handle_type : 0,
             .compatibleHandleTypes = handle_type,
          };
          break;
@@ -398,7 +405,7 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
 
 /* Buffers: a dma-buf (not on Android) or a BLOB AHardwareBuffer (Android)
  * can be imported as a buffer's memory (mali_device_memory.c); nothing is
- * exportable. */
+ * allocated for export. */
 VKAPI_ATTR void VKAPI_CALL
 mali_GetPhysicalDeviceExternalBufferProperties(
    VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
@@ -411,8 +418,16 @@ mali_GetPhysicalDeviceExternalBufferProperties(
    const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 #endif
    const bool importable = pExternalBufferInfo->handleType == type;
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   const VkExternalMemoryFeatureFlags features = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+   const VkExternalMemoryHandleTypeFlags export_from = type;
+#else
+   const VkExternalMemoryFeatureFlags features = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+   const VkExternalMemoryHandleTypeFlags export_from = 0;
+#endif
    pExternalBufferProperties->externalMemoryProperties = (VkExternalMemoryProperties){
-      .externalMemoryFeatures = importable ? VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT : 0,
+      .externalMemoryFeatures = importable ? features : 0,
+      .exportFromImportedHandleTypes = importable ? export_from : 0,
       .compatibleHandleTypes = importable ? type : 0,
    };
 }

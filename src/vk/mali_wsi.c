@@ -562,6 +562,206 @@ mali_wsi_image_bind_native_handle(struct mali_device *dev, struct mali_image *im
 }
 
 /* ---------------------------------------------------------------------- */
+/* AHardwareBuffer images                                                  */
+
+VkFormat
+mali_ahb_vk_format(uint32_t ahb_format)
+{
+   switch (ahb_format) {
+   case MALI_AHB_FORMAT_R8G8B8A8_UNORM:
+   case MALI_AHB_FORMAT_R8G8B8X8_UNORM:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+   case MALI_AHB_FORMAT_R8G8B8_UNORM:
+      return VK_FORMAT_R8G8B8_UNORM;
+   case MALI_AHB_FORMAT_R5G6B5_UNORM:
+      return VK_FORMAT_R5G6B5_UNORM_PACK16;
+   case MALI_AHB_FORMAT_B8G8R8A8_UNORM:
+      return VK_FORMAT_B8G8R8A8_UNORM;
+   case MALI_AHB_FORMAT_R16G16B16A16_FLOAT:
+      return VK_FORMAT_R16G16B16A16_SFLOAT;
+   case MALI_AHB_FORMAT_R10G10B10A2_UNORM:
+      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+   case MALI_AHB_FORMAT_R8_UNORM:
+      return VK_FORMAT_R8_UNORM;
+   case MALI_AHB_FORMAT_R16_UINT:
+      return VK_FORMAT_R16_UINT;
+   case MALI_AHB_FORMAT_R16G16_UINT:
+      return VK_FORMAT_R16G16_UINT;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
+uint32_t
+mali_ahb_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+      return MALI_AHB_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_R8G8B8_UNORM:
+      return MALI_AHB_FORMAT_R8G8B8_UNORM;
+   case VK_FORMAT_R5G6B5_UNORM_PACK16:
+      return MALI_AHB_FORMAT_R5G6B5_UNORM;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+      return MALI_AHB_FORMAT_B8G8R8A8_UNORM;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return MALI_AHB_FORMAT_R16G16B16A16_FLOAT;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      return MALI_AHB_FORMAT_R10G10B10A2_UNORM;
+   case VK_FORMAT_R8_UNORM:
+      return MALI_AHB_FORMAT_R8_UNORM;
+   case VK_FORMAT_R16_UINT:
+      return MALI_AHB_FORMAT_R16_UINT;
+   case VK_FORMAT_R16G16_UINT:
+      return MALI_AHB_FORMAT_R16G16_UINT;
+   default:
+      return 0;
+   }
+}
+
+/*
+ * The Arm gralloc handles seen on our devices. Each starts with
+ * native_handle_t's three ints, then the fds, then the ints; indexes here
+ * count the ints after the fds. The Arm part is Arm's private_handle_t
+ * (magic 0x3141592), whose fields move between gralloc releases and which
+ * a vendor may put behind fields of its own. Read from what each device's
+ * gralloc returned for buffers of known format, size, usage and layers
+ * (allocations of every format and usage an application asks for):
+ *
+ *  - the internal format word: the format in the low bits, the modifier
+ *    bits (AFBC and its options) from bit 16 up, 0 above for a linear
+ *    buffer;
+ *  - plane 0's byte stride, which gralloc keeps even when it reports a
+ *    stride of 0 (MediaTek's for R8 without CPU usage).
+ */
+static const struct {
+   const char *name;
+   int fds, ints;            /* ints: the smallest count; more may follow */
+   int magic, format, byte_stride;
+   int fd;                   /* which fd is the buffer's dma-buf */
+} arm_layouts[] = {
+   /* RG 476H, Unisoc T820, Android 13: dma-buf, metadata memfd. */
+   {"Arm gralloc (Unisoc)", 2, 51, 0, 11, 17, 0},
+   /* RG 477V, MediaTek MT6897, Android 14: MediaTek's gralloc_extra inode,
+    * dma-buf, metadata memfd; 18 ints of MediaTek's before Arm's part. */
+   {"Arm gralloc (MediaTek)", 3, 60, 18, 30, 34, 1},
+   /* RG Vita Pro, RK3576 (struct arm_gralloc_handle above): the format
+    * word's modifiers at 0x48, plane 0's byte stride at 0x50. */
+   {"Arm gralloc (Rockchip)", 2, ARM_GRALLOC_NUM_INTS, 0, 13, 15, 0},
+};
+
+void
+mali_ahb_handle_layout(const struct mali_ahb_desc *d, uint64_t wanted,
+                       struct mali_ahb_layout *out)
+{
+   const int *h = d->handle;
+   *out = (struct mali_ahb_layout){.fd = -1};
+   if (!h || h[1] < 1 || h[1] > GRALLOC_MAX_FDS || h[2] < 0 || h[2] > 1024)
+      return;
+   const int nfds = h[1], nints = h[2];
+   const int *fds = h + 3, *ints = h + 3 + nfds;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(arm_layouts); i++) {
+      if (nfds != arm_layouts[i].fds || nints < arm_layouts[i].ints ||
+          (uint32_t)ints[arm_layouts[i].magic] != ARM_GRALLOC_MAGIC)
+         continue;
+      /* The Rockchip entry also fits the Unisoc handle's counts: the first
+       * that matches wins, the longer handle first. */
+      out->name = arm_layouts[i].name;
+      out->fd = fds[arm_layouts[i].fd];
+      out->modifiers = (uint32_t)ints[arm_layouts[i].format] & 0xffff0000u;
+      out->compressed = out->modifiers != 0;
+      out->row_stride = (uint32_t)ints[arm_layouts[i].byte_stride];
+      return;
+   }
+
+   /* Not a layout we know: the first dma-buf big enough, else any fd that
+    * may be one (the order of mali_wsi_image_bind_gralloc_fds). */
+   struct gralloc_fd cand;
+   unsigned best = 3;
+   for (int i = 0; i < nfds; i++) {
+      gralloc_fd_describe(&cand, fds[i]);
+      const unsigned c = gralloc_fd_class(&cand, wanted);
+      if (c < best) {
+         best = c;
+         out->fd = fds[i];
+         /* A linear buffer is its rows (page rounded); AFBC adds a header
+          * and aligns the image to whole superblocks. */
+         out->compressed = cand.size > 0 &&
+                           (uint64_t)cand.size > ALIGN_POT(wanted, 4096);
+      }
+   }
+}
+
+VkResult
+mali_wsi_ahb_image_layout(struct mali_device *dev, struct mali_image *image,
+                          const struct mali_ahb_desc *d, int *fd)
+{
+   const struct vk_image *vi = &image->vk;
+
+   if (mali_ahb_vk_format(d->format) != vi->format)
+      return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "hardware buffer of format %u for an image of format %d", d->format,
+                       vi->format);
+   if (image->plane_count != 1 || vi->image_type != VK_IMAGE_TYPE_2D || vi->mip_levels != 1 ||
+       vi->samples != 1 || vi->extent.width != d->width || vi->extent.height != d->height ||
+       vi->array_layers != d->layers)
+      return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "hardware buffer of %ux%u, %u layer(s) for a %ux%u image with %u "
+                       "layer(s), %u level(s), %u sample(s)", d->width, d->height, d->layers,
+                       vi->extent.width, vi->extent.height, vi->array_layers, vi->mip_levels,
+                       vi->samples);
+
+   const enum pipe_format format = image->planes[0].format;
+   const unsigned bpp = util_format_get_blocksize(format);
+   uint64_t row = (uint64_t)d->stride * bpp;
+   struct mali_ahb_layout l;
+   mali_ahb_handle_layout(d, MAX2(row, (uint64_t)d->width * bpp) * d->height * d->layers, &l);
+   if (!row)
+      row = l.row_stride;
+   if (l.fd < 0)
+      return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "hardware buffer without a dma-buf");
+   if (l.compressed)
+      return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "hardware buffer of %ux%u, format %u, usage 0x%llx is compressed "
+                       "(%s, modifiers 0x%x): only linear buffers are importable",
+                       d->width, d->height, d->format, (unsigned long long)d->usage,
+                       l.name ? l.name : "buffer bigger than its rows", l.modifiers);
+   if (!row || row % 64 || row > UINT32_MAX || row < (uint64_t)d->width * bpp)
+      return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "hardware buffer of %ux%u, format %u: row pitch of %llu bytes (stride "
+                       "%u pixels, %s) is not usable (rows must be 64-byte aligned)",
+                       d->width, d->height, d->format, (unsigned long long)row, d->stride,
+                       l.name ? l.name : "handle not known");
+
+   const struct mali_image_layout_info info = {
+      .format = format,
+      .modifier = DRM_FORMAT_MOD_LINEAR,
+      .width = vi->extent.width,
+      .height = vi->extent.height,
+      .depth = 1,
+      .samples = 1,
+      .levels = 1,
+      .layers = 1,
+      .explicit_row_stride = (uint32_t)row,
+   };
+   struct mali_image_plane_layout *pl = &image->planes[0].layout;
+   if (!mali_image_plane_layout_init(&info, 0, pl))
+      return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "no linear layout for a hardware-buffer image of format %d", vi->format);
+   /* Layers follow each other without padding (64x64x3 RGBA8 is 0xc000
+    * bytes on both handhelds). */
+   pl->array_stride = pl->slices[0].surface_stride;
+   pl->data_size = pl->array_stride * d->layers;
+   image->size = pl->data_size;
+   image->vk.tiling = VK_IMAGE_TILING_LINEAR;
+   image->vk.drm_format_mod = DRM_FORMAT_MOD_LINEAR;
+   *fd = l.fd;
+   return VK_SUCCESS;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Acquire                                                                 */
 
 VkResult

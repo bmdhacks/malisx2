@@ -100,8 +100,9 @@ raw_writeback_format(unsigned bits)
 
 /* Writeback format, tile-buffer format and swizzle of a render target
  * (pan_desc.c get_rt_formats: the render swizzle is the inverse of the
- * texture one). */
-static void
+ * texture one). Inlined: out of line, its outputs go through memory and
+ * the swizzle inversion is not folded into the packing. */
+static ALWAYS_INLINE void
 rt_formats(enum pipe_format f, uint32_t *writeback, uint32_t *internal, uint32_t *swizzle)
 {
    const struct util_format_description *desc = util_format_description(f);

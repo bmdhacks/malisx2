@@ -410,10 +410,14 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
 {
    struct mali_render_state *r = &cmd->gfx.render;
 
-   memset(r, 0, sizeof(*r));
+   /* Everything but the description is zeroed; the description, most of
+    * the state, is copied over whole. */
    r->active = true;
-   r->first_provoking_vertex = true;
+   r->ubo_stores = false;
+   r->vt_jobs = false;
    r->desc = *desc;
+   memset(&r->rt_count, 0, sizeof(*r) - offsetof(struct mali_render_state, rt_count));
+   r->first_provoking_vertex = true;
    r->rt_count = MAX2(desc->rt_count, 1);
    r->crc_rt = -1;
    cmd->passes++;

@@ -384,6 +384,36 @@ draw_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t params, uint32
    viewport_pass_begin(cmd, 0);
 }
 
+/*
+ * An application's indirect draw with a geometry or tessellation shader:
+ * those draws size their buffers and their compute jobs from the counts on
+ * the CPU (mali_cmd_draw.c draw_gs, draw_tess), which an indirect draw
+ * does not have. Drawn as a plain draw, the evaluation or rasterization
+ * shader ran as the vertex shader on the wrong inputs and the device was
+ * lost. The command buffer is refused instead: vkEndCommandBuffer returns
+ * the error and the GPU never sees the draw.
+ */
+static bool
+indirect_refused(struct mali_cmd_buffer *cmd)
+{
+#if MALI_WITH_POLY
+   const struct mali_graphics_pipeline *p = cmd->gfx.draw.pipeline;
+   if (unlikely(p && (p->gs || p->tess))) {
+      static bool said;
+      if (!said) {
+         said = true;
+         mesa_loge("malisx2: an indirect draw with a geometry or tessellation shader is not "
+                   "supported; the command buffer is refused");
+      }
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return true;
+   }
+#else
+   (void)cmd;
+#endif
+   return false;
+}
+
 /* One indexed draw whose VkDrawIndexedIndirectCommand the GPU writes
  * (tessellation, mali_cmd_draw.c), once per viewport when the evaluation
  * shader writes gl_ViewportIndex. */
@@ -398,6 +428,8 @@ MALI_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                                VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   if (indirect_refused(cmd))
+      return;
    VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
    draw_indirect(cmd, false, vk_buffer_address(buffer, offset), stride, 0, drawCount);
 }
@@ -407,6 +439,8 @@ MALI_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer, VkBuffer _b
                                       VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   if (indirect_refused(cmd))
+      return;
    VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
    draw_indirect(cmd, true, vk_buffer_address(buffer, offset), stride, 0, drawCount);
 }
@@ -418,6 +452,8 @@ MALI_PER_ARCH(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer, VkBuffer _buf
                                     uint32_t stride)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   if (indirect_refused(cmd))
+      return;
    VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
    VK_FROM_HANDLE(vk_buffer, count, countBuffer);
    draw_indirect(cmd, false, vk_buffer_address(buffer, offset), stride,
@@ -431,6 +467,8 @@ MALI_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer, VkBuff
                                            uint32_t stride)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   if (indirect_refused(cmd))
+      return;
    VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
    VK_FROM_HANDLE(vk_buffer, count, countBuffer);
    draw_indirect(cmd, true, vk_buffer_address(buffer, offset), stride,

@@ -750,7 +750,8 @@ void mali_jm_draw_tmpl_init(struct mali_jm_draw_tmpl *t);
  *    a guess at its use of the tiler heap: vertices x instances x (packet
  *    stride + 16) on v9 (vertex packets and polygon lists), vertices x
  *    instances x 32 on v7 (polygon lists only: the varyings are in command
- *    memory). The next pass's begin closes the batch past half a heap slot.
+ *    memory). The next pass's begin closes the batch past
+ *    MALI_JM_HEAP_CLOSE_EST.
  */
 void mali_jm_cmd_pass_split(struct mali_cmd_buffer *cmd);
 
@@ -1051,8 +1052,13 @@ struct mali_jm_atom_info {
  * Each slot is a separate growable allocation (a GROW_ON_GPF fault commits
  * every page up to the faulting one, so windows inside one region would
  * commit the gaps between them): GPU read/write, no CPU access,
- * TILER_ALIGN_TOP, 2 MiB committed, 2 MiB growth steps, 256 MiB of VA (the
- * T820 blob's big JIT heaps are 360 MiB).
+ * TILER_ALIGN_TOP, 2 MiB committed, 2 MiB growth steps, 256 MiB of VA on
+ * v7 (the T820 blob's big JIT heaps are 360 MiB) and 1 GiB on v9: a single
+ * v9 pass can tile more than 256 MiB (half a million one-pixel points ran
+ * a 256 MiB slot out of memory, 0x60, on the G57; v7 passes the same
+ * draw). Only the address space is reserved; the tiler commits what it
+ * uses. A batch closes at MALI_JM_HEAP_CLOSE_EST of estimated use
+ * (mali_jm_cmd_render.c) on both.
  *
  * The ring starts with MALI_JM_HEAP_SLOTS slots and grows, never shrinks,
  * up to MALI_JM_HEAP_SLOTS_GROWN. A submission with more tiled batches than
@@ -1074,7 +1080,12 @@ struct mali_jm_atom_info {
 #define MALI_JM_HEAP_GROW_WINDOW 32
 #define MALI_JM_HEAP_GROW_HITS 8
 #define MALI_JM_HEAP_CHUNK (2ull << 20)
+#if PAN_ARCH >= 9
+#define MALI_JM_HEAP_SLOT_SIZE (1024ull << 20)
+#else
 #define MALI_JM_HEAP_SLOT_SIZE (256ull << 20)
+#endif
+#define MALI_JM_HEAP_CLOSE_EST (128ull << 20)
 
 struct mali_jm_heap {
    simple_mtx_t lock;

@@ -70,8 +70,9 @@ mali_jm_heap_finish(struct mali_jm_device *jd)
 
 /* A slot's memory: GPU-only and growable. On a 64-bit job-manager context
  * the kernel makes it SAME_VA, so mali_kbase_alloc maps it whole with no CPU
- * access (PROT_NONE) to get its address; each slot takes 256 MiB of the
- * process's address space and commits 2 MiB until the tiler grows it. */
+ * access (PROT_NONE) to get its address; each slot takes 256 MiB (v7) or
+ * 1 GiB (v9) of the process's address space and commits 2 MiB until the
+ * tiler grows it. */
 static bool
 slot_alloc(struct mali_jm_device *jd, struct mali_kbase_bo *bo)
 {

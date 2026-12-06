@@ -2006,10 +2006,12 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
        * Limits that follow from our descriptor and shader-interface design,
        * which is panvk's for v11: 7 sets, 2^20 descriptors per type, 16
        * dynamic uniform and 8 dynamic storage buffers, 16 vertex buffers,
-       * 1 MiB uniform buffers (12-bit entry count of 16-byte entries),
-       * 256 bytes of push constants.
+       * 2 GiB uniform buffers (the Buffer descriptor's byte size is 32 bits
+       * and LD_PKA's offset a 32-bit register; panvk and Arm's driver report
+       * the same), 256 bytes of push constants. v7's Uniform Buffer
+       * descriptor counts 16-byte entries in 12 bits: 64 KiB there (below).
        */
-      .maxUniformBufferRange = 1u << 20,
+      .maxUniformBufferRange = 1u << 31,
       .maxPushConstantsSize = 256,
       .maxBoundDescriptorSets = 7,
 

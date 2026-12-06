@@ -301,9 +301,12 @@ mali_gs_setup_indirect(global struct mali_poly_indirect *a)
 
    poly_indirect_vertex(a, vp, heap, c);
    if (a->fused_slots) {
-      /* One draw of fused_slots vertices per input primitive. */
+      /* One draw of fused_slots vertices per input primitive, with the
+       * command's first vertex and first instance (draw_gs). */
       a->draw_out[0] = prims * a->fused_slots;
       a->draw_out[1] = c.instances;
+      a->draw_out[2] = c.first_vertex;
+      a->draw_out[3] = c.first_instance;
       return;
    }
    poly_indirect_grid(a, MALI_POLY_GRID_VS, (c.count + 63) / 64, c.instances);

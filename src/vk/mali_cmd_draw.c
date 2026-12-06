@@ -306,17 +306,19 @@ draw_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 
    if (g->fused_slots) {
       /* One draw (mali_shader.c fused_gs_rast): a list of fused_slots
-       * vertices per input primitive, for each instance. */
+       * vertices per input primitive, for each instance, with the
+       * application's first vertex and first instance, which the vertex
+       * shader it runs reads. */
       d->sysvals.poly.vertex_params = upload(cmd, &vp, sizeof(vp));
       d->sysvals.poly.geometry_params = upload(cmd, &gp, sizeof(gp));
       if (!d->sysvals.poly.vertex_params || !d->sysvals.poly.geometry_params)
          return;
-      d->first_vertex = di->vertex_offset;
-      d->base_instance = di->first_instance;
       d->dirty |= MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_VS_SRT;
       const struct mali_draw_info ld = {
          .count = prims * g->fused_slots,
          .instance_count = inst,
+         .vertex_offset = di->vertex_offset,
+         .first_instance = di->first_instance,
       };
       draw_viewports(cmd, &ld);
       return;

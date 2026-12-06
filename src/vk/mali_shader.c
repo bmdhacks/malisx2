@@ -3723,8 +3723,10 @@ fused_gs_rast(struct mali_device *dev, const nir_shader *gs_in, const nir_shader
    st.found = nir_local_variable_create(impl, glsl_bool_type(), "found");
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
-   /* The draw has no vertex offset (draw_gs): vertex 0 up. */
-   nir_def *raw = nir_load_vertex_id(&b);
+   /* The draw's vertex offset is the application's first vertex (draw_gs),
+    * which the vertex shader's index adds back (fused_vertex_id): the
+    * draw's own vertices count from 0. */
+   nir_def *raw = nir_isub(&b, nir_load_vertex_id(&b), nir_load_first_vertex(&b));
    const unsigned slots = per_prim * corners;
    st.prim = nir_udiv_imm(&b, raw, slots);
    nir_def *c = nir_umod_imm(&b, raw, slots);

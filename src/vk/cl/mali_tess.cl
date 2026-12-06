@@ -320,3 +320,39 @@ mali_gs_setup_indirect(global struct mali_poly_indirect *a)
       a->draw_out[2] = offs / 4;
    }
 }
+
+/* Tessellation (mali_cmd_draw.c draw_tess, the path with the counting,
+ * finishing and index passes). */
+KERNEL(1)
+mali_tess_setup_indirect(global struct mali_poly_indirect *a)
+{
+   global struct poly_vertex_params *vp = (global struct poly_vertex_params *)(uintptr_t)a->vp;
+   global struct poly_tess_params *tp = (global struct poly_tess_params *)(uintptr_t)a->params;
+   global struct poly_heap *heap = (global struct poly_heap *)(uintptr_t)a->heap;
+   struct poly_cmd c = poly_indirect_command(a);
+   poly_indirect_clear(a);
+
+   uint in_patches = a->prim ? c.count / a->prim : 0;
+   uint patches = in_patches * c.instances;
+   tp->nr_patches = patches;
+   tp->patches_per_instance = in_patches;
+   if (!patches)
+      return;
+
+   poly_indirect_vertex(a, vp, heap, c);
+   tp->tcs_buffer =
+      (global float *)(heap->base + poly_heap_alloc_offs(heap, patches * a->tcs_stride, 16));
+   global uint *counts = (global uint *)(heap->base + poly_heap_alloc_offs(heap, patches * 8, 16));
+   for (uint i = 0; i < 2 * patches; i++)
+      counts[i] = 0;
+   tp->coord_allocs = counts;
+   tp->counts = counts + patches;
+
+   poly_indirect_grid(a, MALI_POLY_GRID_VS, (c.count + 63) / 64, c.instances);
+   poly_indirect_grid(a, MALI_POLY_GRID_STAGE, in_patches, c.instances);
+   poly_indirect_grid(a, MALI_POLY_GRID_COUNT, (patches + 63) / 64, 1);
+   poly_indirect_grid(a, MALI_POLY_GRID_WRITE,
+                      (patches + MALI_TESS_LANES - 1) / MALI_TESS_LANES * MALI_TESS_LANES *
+                         MALI_TESS_THREADS / 64,
+                      1);
+}

@@ -211,9 +211,10 @@ enum mali_meta_shader {
    MALI_META_TESS_RECORD_FINISH_QUADS,
    MALI_META_TESS_EMIT_TRIANGLES,
    MALI_META_TESS_EMIT_QUADS,
-   /* CSF indirect draws with a geometry shader: the command read on the
-    * GPU (vk/cl/mali_poly_indirect.h). */
+   /* CSF indirect draws with a geometry shader or tessellation: the
+    * command read on the GPU (vk/cl/mali_poly_indirect.h). */
    MALI_META_GS_SETUP_INDIRECT,
+   MALI_META_TESS_SETUP_INDIRECT,
    MALI_META_COUNT,
 };
 

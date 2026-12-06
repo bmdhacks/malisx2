@@ -888,14 +888,127 @@ static void
 draw_tess_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uint64_t count_va,
                    uint32_t index, uint32_t max_draws)
 {
-   (void)indexed, (void)draw, (void)count_va, (void)index, (void)max_draws;
-   static bool said;
-   if (!said) {
-      said = true;
-      mesa_loge("malisx2: an indirect draw with tessellation is not supported; the command "
-                "buffer is refused");
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   const struct mali_graphics_pipeline *p = d->pipeline;
+   const struct mali_tess_shaders *t = p->tess;
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const uint32_t patch_size =
+      BITSET_TEST(p->dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS)
+         ? dyn->ts.patch_control_points
+         : p->state.ts.patch_control_points;
+   const unsigned domain = t->mode == TESS_PRIMITIVE_ISOLINES ? 0
+                           : t->mode == TESS_PRIMITIVE_QUADS  ? 2
+                                                              : 1;
+   const uint64_t heap = poly_heap(cmd);
+   struct mali_ptr ap = mali_cmd_alloc(cmd, sizeof(struct mali_poly_indirect), 64);
+   const struct mali_shader *count =
+      MALI_PER_ARCH(cmd_meta_shader)(cmd, MALI_META_TESS_COUNT_ISOLINES + domain);
+   const struct mali_shader *finish = MALI_PER_ARCH(cmd_meta_shader)(cmd, MALI_META_TESS_FINISH);
+   const struct mali_shader *write =
+      MALI_PER_ARCH(cmd_meta_shader)(cmd, MALI_META_TESS_WRITE_ISOLINES + domain);
+   if (!heap || !ap.cpu || !count || !finish || !write) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
    }
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   const uint64_t out_draws = ap.gpu + offsetof(struct mali_poly_indirect, draw_out);
+
+   /* The parameter blocks with what does not depend on the counts; the
+    * setup kernel takes the control shader's outputs, the per-patch
+    * counts and the vertex shader's outputs from the heap. */
+   const VkTessellationDomainOrigin origin =
+      BITSET_TEST(p->dynamic, MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN) ? dyn->ts.domain_origin
+                                                                : p->state.ts.domain_origin;
+   struct poly_tess_params tp = {
+      .heap = heap,
+      .patch_coord_buffer = heap + POLY_HEAP_HEADER,
+      .out_draws = out_draws,
+      .tcs_per_vertex_outputs = t->tcs_per_vertex_outputs,
+      .input_patch_size = patch_size,
+      .output_patch_size = t->tcs_output_patch_size,
+      .tcs_patch_constants = t->tcs_patch_outputs,
+      .tcs_stride_el = t->tcs_output_stride / 4,
+      .partitioning = t->spacing == TESS_SPACING_EQUAL ? POLY_TESS_PARTITIONING_INTEGER
+                      : t->spacing == TESS_SPACING_FRACTIONAL_ODD
+                         ? POLY_TESS_PARTITIONING_FRACTIONAL_ODD
+                         : POLY_TESS_PARTITIONING_FRACTIONAL_EVEN,
+      .points_mode = t->points,
+      .isolines = t->mode == TESS_PRIMITIVE_ISOLINES,
+   };
+   if (!t->points && t->mode != TESS_PRIMITIVE_ISOLINES)
+      tp.ccw = t->ccw ^ (origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
+   const uint32_t wg[3] = {64, 1, 1};
+   struct poly_vertex_params vp;
+   poly_vertex_params_init(&vp, t->vs_outputs, wg);
+   if (indexed)
+      vp.index_size_B = d->ib.index_size;
+   d->sysvals.poly.vertex_params = upload(cmd, &vp, sizeof(vp));
+   d->sysvals.poly.tess_params = upload(cmd, &tp, sizeof(tp));
+   if (!d->sysvals.poly.vertex_params || !d->sysvals.poly.tess_params)
+      return;
+
+   /* The vertex and control shaders' blocks as for first vertex and first
+    * instance 0. The attributes are read by the vertex shader's job, or
+    * by the control shader when it runs the vertex shader itself. */
+   d->first_vertex = 0;
+   d->base_instance = 0;
+   struct mali_graphics_sysvals sv;
+   mali_gfx_fill_sysvals(cmd, &sv);
+   uint64_t vs_fau = 0, vs_srt = 0, drv = 0;
+   if (t->sw_vs) {
+      vs_fau = MALI_PER_ARCH(cmd_gfx_fau)(cmd, t->sw_vs, &sv, cmd->push_constants,
+                                          sizeof(cmd->push_constants));
+      vs_srt = mali_gfx_shader_vs_srt(cmd, t->sw_vs, &drv);
+   }
+   const uint64_t tcs_fau = MALI_PER_ARCH(cmd_gfx_fau)(cmd, t->tcs, &sv, cmd->push_constants,
+                                                        sizeof(cmd->push_constants));
+   const uint64_t tcs_srt = mali_gfx_shader_vs_srt(cmd, t->tcs, t->sw_vs ? NULL : &drv);
+   if ((t->sw_vs && !vs_srt) || !tcs_srt || (t->sw_vs && t->sw_vs->fau.total_count && !vs_fau) ||
+       (t->tcs->fau.total_count && !tcs_fau)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   struct mali_poly_indirect a;
+   const struct mali_shader *const sh[2] = {t->sw_vs, t->tcs};
+   const uint64_t fau[2] = {vs_fau, tcs_fau};
+   poly_indirect_fill(cmd, &a, indexed, draw, count_va, index, max_draws, heap, t->vs_outputs,
+                      sh, fau, drv);
+   a.params = d->sysvals.poly.tess_params;
+   a.prim = patch_size;
+   a.tcs_stride = t->tcs_output_stride;
+   memcpy(ap.cpu, &a, sizeof(a));
+   if (!poly_indirect_setup(cmd, MALI_META_TESS_SETUP_INDIRECT, ap.gpu))
+      return;
+
+   if (t->sw_vs)
+      MALI_PER_ARCH(cmd_vt_dispatch_indirect)(
+         cmd, t->sw_vs, vs_srt, vs_fau,
+         ap.gpu + offsetof(struct mali_poly_indirect, grid[MALI_POLY_GRID_VS]));
+   MALI_PER_ARCH(cmd_vt_dispatch_indirect)(
+      cmd, t->tcs, tcs_srt, tcs_fau,
+      ap.gpu + offsetof(struct mali_poly_indirect, grid[MALI_POLY_GRID_STAGE]));
+
+   /* The tessellator: count, then (always: it writes the draw, of nothing
+    * for a draw without patches) the offsets, then the indices. */
+   const struct mali_meta_tess_push push = {.params = d->sysvals.poly.tess_params};
+   const uint32_t one[3] = {1, 1, 1};
+   MALI_PER_ARCH(cmd_vt_dispatch_shader_indirect)(
+      cmd, count, &push, sizeof(push),
+      ap.gpu + offsetof(struct mali_poly_indirect, grid[MALI_POLY_GRID_COUNT]));
+   MALI_PER_ARCH(cmd_vt_dispatch_shader)(cmd, finish, &push, sizeof(push), one);
+   MALI_PER_ARCH(cmd_vt_dispatch_shader_indirect)(
+      cmd, write, &push, sizeof(push),
+      ap.gpu + offsetof(struct mali_poly_indirect, grid[MALI_POLY_GRID_WRITE]));
+
+   /* The draw of the tessellator's indices, into the heap. */
+   const __typeof__(d->ib) saved_ib = d->ib;
+   d->ib.addr = heap + POLY_HEAP_HEADER;
+   d->ib.size = POLY_HEAP_SIZE;
+   d->ib.index_size = 4;
+   d->dirty |= MALI_GFX_DIRTY_INDEX | MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_VS_SRT;
+   MALI_PER_ARCH(cmd_draw_indirect_one)(cmd, true, out_draws);
+   d->ib = saved_ib;
+   d->dirty |= MALI_GFX_DIRTY_INDEX;
 }
 
 void

@@ -25,6 +25,13 @@
  * shader stage, the fragment stream for everything else (bottom of pipe
  * and all commands included). A stamp is therefore ordered after the work
  * of its own subqueue only; the others are not waited for.
+ *
+ * A fragment-stream stamp inside a render pass would go in front of the
+ * pass's own fragment work, which is issued when the pass ends: an
+ * application timing its passes would read each pass's begin and end as
+ * one point. It is emitted at the end of the pass instead
+ * (cmd_oq_pass_end), behind the pass's fragment jobs, as the job manager
+ * does it (mali_jm_query.c).
  */
 
 #include "mali_cmd_state.h"
@@ -125,13 +132,32 @@ query_views(const struct mali_cmd_buffer *cmd)
 /* The stage is a 64-bit mask (VK_KHR_synchronization2): the stages that
  * only exist in it (copy, blit, index input, pre-rasterization shaders, ...)
  * pick the stream like the 32-bit ones do. */
+/* One timestamp on subqueue sq's stream: the value word val, then its
+ * availability word avail. */
+static void
+emit_stamp(struct mali_cmd_buffer *cmd, enum mali_subqueue sq, bool top, uint64_t val,
+           uint64_t avail)
+{
+   const struct mali_csf_device *csf = cmd->dev->csf;
+   struct cs_builder *b = mali_cmd_cs(cmd, sq);
+   struct cs_index addr = mali_cs_scratch_reg64(b, 0);
+   struct cs_index one = mali_cs_scratch_reg64(b, 2);
+
+   cs_move64_to(b, addr, val);
+   cs_store_state(b, addr, 0, MALI_CS_STATE_TIMESTAMP,
+                  cs_defer(top ? 0 : csf->sb.all_iters_mask, MALI_SB_DEFERRED_FLUSH));
+   cs_move64_to(b, addr, avail);
+   cs_move64_to(b, one, 1);
+   cs_sync64_set(b, false, MALI_CS_SYNC_SCOPE_SYSTEM, one, addr,
+                 cs_defer(MALI_SB_MASK(MALI_SB_DEFERRED_FLUSH), MALI_SB_DEFERRED_SYNC));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage,
                                   VkQueryPool _pool, uint32_t query)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(mali_query_pool, pool, _pool);
-   const struct mali_csf_device *csf = cmd->dev->csf;
    const uint32_t views = query_views(cmd);
 
    const bool top = stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT ||
@@ -142,19 +168,24 @@ MALI_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStage
    else if (stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
       sq = MALI_SUBQUEUE_COMPUTE;
 
-   struct cs_builder *b = mali_cmd_cs(cmd, sq);
-   struct cs_index addr = mali_cs_scratch_reg64(b, 0);
-   struct cs_index one = mali_cs_scratch_reg64(b, 2);
-
-   for (uint32_t v = 0; v < views; v++) {
-      cs_move64_to(b, addr, mali_query_val_va(pool, query + v));
-      cs_store_state(b, addr, 0, MALI_CS_STATE_TIMESTAMP,
-                     cs_defer(top ? 0 : csf->sb.all_iters_mask, MALI_SB_DEFERRED_FLUSH));
-      cs_move64_to(b, addr, mali_query_avail_va(pool, query + v));
-      cs_move64_to(b, one, 1);
-      cs_sync64_set(b, false, MALI_CS_SYNC_SCOPE_SYSTEM, one, addr,
-                    cs_defer(MALI_SB_MASK(MALI_SB_DEFERRED_FLUSH), MALI_SB_DEFERRED_SYNC));
+   if (sq == MALI_SUBQUEUE_FRAGMENT && cmd->gfx.render.active) {
+      /* Emitted at the end of the pass (cmd_oq_pass_end); the value word's
+       * address is 8-byte aligned, bit 0 marks it. */
+      uint64_t *slot = util_dynarray_grow(&cmd->oq_done, uint64_t, 2 * views);
+      if (!slot) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      for (uint32_t v = 0; v < views; v++) {
+         slot[2 * v] = mali_query_val_va(pool, query + v) | 1;
+         slot[2 * v + 1] = mali_query_avail_va(pool, query + v);
+      }
+      return;
    }
+
+   for (uint32_t v = 0; v < views; v++)
+      emit_stamp(cmd, sq, top, mali_query_val_va(pool, query + v),
+                 mali_query_avail_va(pool, query + v));
 }
 
 /* The 1.0 form. A VkPipelineStageFlagBits value is the same bits as the
@@ -214,13 +245,29 @@ emit_oq_signals(struct mali_cmd_buffer *cmd, const uint64_t *addrs, unsigned n)
    }
 }
 
+/* The end of a render pass, after its fragment jobs: the occlusion queries
+ * that ended inside it, and the fragment-stream timestamps written inside
+ * it (CmdWriteTimestamp2: the value word's address with bit 0 set, then the
+ * availability word's). */
 void
 MALI_PER_ARCH(cmd_oq_pass_end)(struct mali_cmd_buffer *cmd)
 {
    const unsigned n = util_dynarray_num_elements(&cmd->oq_done, uint64_t);
    if (likely(!n))
       return;
-   emit_oq_signals(cmd, util_dynarray_begin(&cmd->oq_done), n);
+   uint64_t *a = util_dynarray_begin(&cmd->oq_done);
+   unsigned m = 0;
+   for (unsigned i = 0; i < n; i++) {
+      if (a[i] & 1) {
+         if (i + 1 < n)
+            emit_stamp(cmd, MALI_SUBQUEUE_FRAGMENT, false, a[i] & ~1ull, a[i + 1]);
+         i++;
+      } else {
+         a[m++] = a[i];
+      }
+   }
+   if (m)
+      emit_oq_signals(cmd, a, m);
    util_dynarray_clear(&cmd->oq_done);
 }
 

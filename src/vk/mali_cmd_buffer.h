@@ -186,9 +186,11 @@ struct mali_cmd_buffer {
    /* Timing regions (src/measurement/); NULL unless timing is on. */
    struct mali_measure_cmd *measure;
 
-   /* Occlusion queries that ended inside the open render pass: the GPU
-    * addresses (uint64_t) of their availability words, set behind the
-    * pass's fragment jobs (mali_cmd_query.c). */
+   /* Queries that end behind the open render pass's fragment jobs, emitted
+    * when it ends (mali_cmd_query.c), as GPU addresses (uint64_t): an
+    * occlusion query's availability word; or a fragment-stream timestamp
+    * written inside the pass, as its value word with bit 0 set, then its
+    * availability word. */
    struct util_dynarray oq_done;
 };
 

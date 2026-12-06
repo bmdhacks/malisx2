@@ -2329,9 +2329,7 @@ lower_depth_bounds(nir_shader *nir, const struct vk_graphics_pipeline_state *sta
    nir_def *lo = nir_channel(&b, bounds, 0);
    nir_def *hi = nir_channel(&b, bounds, 1);
 
-   /* The phis' constant sources are built before each if: built after
-    * nir_pop_if they would sit in the merge block ahead of its phi. */
-   nir_def *pass = NULL, *zero = nir_imm_int(&b, 0), *all = nir_imm_int(&b, ~0);
+   nir_def *pass = NULL;
    nir_push_if(&b, nir_fneu_imm(&b, lo, -INFINITY));
    if (single) {
       nir_def *z = load_stored_depth(&b, state, nir_imm_int(&b, 0));
@@ -2347,13 +2345,13 @@ lower_depth_bounds(nir_shader *nir, const struct vk_graphics_pipeline_state *sta
          nir_def *inside = nir_iand(&b, nir_fge(&b, z, lo), nir_fge(&b, hi, z));
          nir_def *bit = nir_bcsel(&b, inside, nir_imm_int(&b, BITFIELD_BIT(s)), nir_imm_int(&b, 0));
          nir_pop_if(&b, NULL);
-         pass = nir_ior(&b, pass, nir_if_phi(&b, bit, zero));
+         pass = nir_ior(&b, pass, nir_if_phi(&b, bit, nir_imm_int(&b, 0)));
       }
    }
    nir_pop_if(&b, NULL);
 
    if (!single) {
-      nir_def *mask = nir_if_phi(&b, pass, all);
+      nir_def *mask = nir_if_phi(&b, pass, nir_imm_int(&b, ~0));
       if (early)
          nir_demote_if(&b, nir_ieq_imm(&b, mask, 0));
       b.cursor = nir_after_impl(impl);

@@ -58,9 +58,10 @@
  * whose FAU block holds uniform buffer words gets a job that copies them
  * in, also in front of the Vertex job. The Vertex job's Dependency 1 is
  * the vertex shader's last copy job, the Tiler job's Dependency 1 the
- * Vertex job and its Dependency 2 the previous tiler-side job. A pending
- * barrier goes to the draw's first job, and to the Vertex job as well
- * when that first job is a fragment shader's copy.
+ * Vertex job; its Dependency 2 is 0, as the Tiler jobs of a chain are
+ * tiled in chain order (mali_jm_chain_dep2). A pending barrier goes to
+ * the draw's first job, and to the Vertex job as well when that first job
+ * is a fragment shader's copy.
  */
 
 #include "mali_cmd_state.h"
@@ -1518,7 +1519,7 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
     * draw's jobs until that vertex shader is done. While tiler_defer is
     * set, this draw's copy jobs and Vertex job go in ahead of the pending
     * Tiler jobs (mali_jm_cmd_add_job). The Tiler jobs stay in draw order
-    * among themselves (Dependency 2). With a barrier pending they are
+    * among themselves (chain order). With a barrier pending they are
     * linked first, so that it orders this draw's jobs after them. */
    const bool pending = c->pending != 0;
    const bool defer = !pending;

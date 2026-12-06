@@ -335,8 +335,9 @@ mali_v7_cmd_meta_quads(struct mali_cmd_buffer *cmd, const void *draw, const VkRe
  * Fullscreen jobs (type 12, 128 bytes) running the Draw descriptor dcd over
  * rect in layers [base_layer, base_layer + layer_count), one per layer, on
  * the layer's tiler context. They are tiler-side jobs in the batch's vtc
- * chain (Dependency 2 = the previous tiler-side job). barrier: the header's
- * Barrier bit, which the blob sets on its in-pass clears.
+ * chain (Dependency 2 = the previous tiler-side job, and the next draw's
+ * job depends on the last of them: mali_jm_chain_break). barrier: the
+ * header's Barrier bit, which the blob sets on its in-pass clears.
  */
 static void
 fullscreen_jobs(struct mali_cmd_buffer *cmd, uint64_t dcd, const VkRect2D *rect,
@@ -378,8 +379,12 @@ fullscreen_jobs(struct mali_cmd_buffer *cmd, uint64_t dcd, const VkRect2D *rect,
          cfg.address = mali_jm_pass_tiler(r, l);
       }
       struct mali_jm_chain *c = mali_jm_cmd_pass_vtc(cmd);
+      /* Not of the run's type: after the previous tiler-side job, and the
+       * next draw after this one. */
+      mali_jm_chain_break(c);
       struct mali_ptr job = mali_jm_cmd_add_job(cmd, c, MALI_JOB_TYPE_FULLSCREEN,
                                                 pan_size(FULLSCREEN_JOB), barrier, 0);
+      mali_jm_chain_break(c);
       if (!job.cpu)
          return;
       memcpy((uint8_t *)job.cpu + 32, tmpl + 32, sizeof(tmpl) - 32);

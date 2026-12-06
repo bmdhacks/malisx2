@@ -18,11 +18,12 @@
  * fills in their dependencies.
  *
  * Linking follows Mesa (pan_jc.h pan_jc_add_job): every job of a chain
- * takes the next index (unique and increasing), a tiler-side job depends
- * on the previous tiler-side job through Dependency 2, and the previous
- * job's Next is written once the next job exists. All of it is stores to
- * write-combined command memory; nothing is read back. The queue's
- * "dsb st" before JOB_SUBMIT makes them visible.
+ * takes the next index (unique and increasing), and the previous job's
+ * Next is written once the next job exists. Dependency 2 between
+ * tiler-side jobs follows the blob instead: only where the job type
+ * changes (mali_jm_chain_dep2), not between the draws of a pass. All of
+ * it is stores to write-combined command memory; nothing is read back.
+ * The queue's "dsb st" before JOB_SUBMIT makes them visible.
  *
  * Barriers are applied lazily, per job slot: a barrier records what the
  * next vtc job and the next fragment job have to wait for, and the
@@ -409,16 +410,20 @@ static inline void
 link_job_side(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, struct mali_ptr job,
               enum mali_job_type type, bool barrier, uint16_t dep1, bool tiler_side)
 {
-   const uint16_t index = ++c->index;
+   /* Below UINT16_MAX (the callers checked chain_has_room). */
+   const uint32_t index = c->index + 1u;
+   c->index = (uint16_t)index;
 
    pan_cast_and_pack(job.cpu, JOB_HEADER, h) {
       h.type = type;
       h.barrier = barrier;
       h.index = index;
       h.dependency_1 = dep1;
-      h.dependency_2 = tiler_side ? c->tiler_dep : 0;
+      h.dependency_2 = tiler_side ? mali_jm_chain_dep2(c) : 0;
    }
-   mali_jm_chain_link(c, job, index, tiler_side);
+   mali_jm_chain_link(c, job);
+   if (tiler_side)
+      mali_jm_chain_tiler(c, index);
    mali_jm_cmd_note_reset(cmd, job.cpu, NULL, 16);
 }
 
@@ -455,7 +460,8 @@ mali_v7_link_tilers(struct mali_cmd_buffer *cmd, unsigned keep)
       if (!chain_has_room(cmd, c))
          break;
       /* An indirect draw's Tiler job: Not Started until its patch job
-       * writes the type, a tiler-side job all the same. */
+       * writes the type, a tiler-side job all the same, in the run of
+       * Tiler jobs (mali_jm_chain_dep2). */
       const bool ns = jm->pend_tiler_ns & BITFIELD_BIT(i);
       link_job_side(cmd, c, jm->pend_tiler[i],
                     ns ? MALI_JOB_TYPE_NOT_STARTED : MALI_JOB_TYPE_TILER, false,

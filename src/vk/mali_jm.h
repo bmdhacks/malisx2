@@ -46,6 +46,7 @@
 #include <string.h>
 
 #include "util/simple_mtx.h"
+#include "util/u_endian.h"
 #include "util/u_dynarray.h"
 #include "vk_command_buffer.h"
 #include "vk_queue.h"
@@ -95,7 +96,17 @@ struct mali_jm_chain {
    uint64_t first;          /* GPU VA of the first job; 0: empty */
    uint32_t *prev_next;     /* CPU pointer to the last header's Next (written only) */
    uint16_t index;          /* last job index (Mesa's scheme: unique, increasing) */
-   uint16_t tiler_dep;      /* index of the last tiler-side job */
+   /* The tiler-side jobs so far (mali_jm_chain_dep2): the index of the
+    * last one, and the Dependency 2 of the next one, 0 while the run of
+    * draws goes on. A draw sets both with one 32-bit store (tiler_deps =
+    * its index). */
+   union {
+      struct {
+         uint16_t tiler_last;
+         uint16_t tiler_next;
+      };
+      uint32_t tiler_deps;
+   };
    uint32_t jobs;
    uint8_t pending;         /* MALI_JM_PENDING_* */
    /* The chain writes system timestamps: its atom asks for PERMON, without
@@ -614,8 +625,8 @@ void mali_jm_cmd_mark_frag_transfer(struct mali_cmd_buffer *cmd);
  * Append a job to chain c: size bytes (the whole job, its header included)
  * at 128-byte alignment from command memory, with the header written
  * (type, the next index, Barrier from the chain's pending barrier or
- * `barrier`, Dependency 1 = dep1, Dependency 2 = the previous tiler-side
- * job for a tiler-side job, Next = 0) and linked behind the chain's last
+ * `barrier`, Dependency 1 = dep1, Dependency 2 = mali_jm_chain_dep2 for a
+ * tiler-side job, Next = 0) and linked behind the chain's last
  * job. A pending Cache Flush job goes in first. On v7 the pending Tiler
  * jobs (struct mali_jm_cmd::pend_tiler) are linked into the open batch's
  * vtc chain before anything else, whatever chain c is, unless a draw holds
@@ -655,16 +666,72 @@ struct nir_shader *MALI_PER_ARCH(build_index_minmax_nir)(struct mali_device *dev
 #endif
 
 /*
+ * Dependency 2 of tiler-side jobs. The tiler takes the tiler-side jobs of
+ * one chain in chain order when they are of one type, as the blob relies
+ * on: it gives a tiler-side job Dependency 2 on the one before only when
+ * the type changes (or after a flush), and the draws of a pass run with no
+ * dependency between them. A dependency on the previous draw would make
+ * each draw's vertex shading wait until the previous draw had finished:
+ * the job manager starts a chain's jobs in order and holds every job
+ * behind one whose dependencies are not met, so draws would run one at a
+ * time.
+ *
+ * The run is the jobs of draws: Malloc Vertex jobs on v9, Tiler jobs on
+ * v7 (whose Vertex jobs, the vertex shading, depend on nothing already;
+ * v7's full-screen draws are Tiler jobs too). An indirect draw's job is in
+ * the run as well: it is Not Started until its patch job makes it a job of
+ * the run's type (or a Null job), and the job manager reads it only then
+ * (the patch job has Suppress Prefetch). v9's Fullscreen jobs are the one
+ * other tiler-side type: such a job depends on the previous tiler-side job
+ * and the next draw depends on it (mali_jm_chain_break before and after
+ * it). Barriers are the Barrier bit of the job that waits
+ * (mali_jm_cmd_add_job), which waits for every earlier job of the chain.
+ *
+ * The run goes on across the passes of a batch, which share its chain
+ * (the blob gives each pass a chain of its own): each pass tiles into its
+ * own tiler contexts, in chain order. The blob also runs jobs on different
+ * tiler contexts in one run: a multiview draw's job per view.
+ *
+ * Mesa's pan_jc chains every tiler-side job on the previous one.
+ */
+#if !UTIL_ARCH_LITTLE_ENDIAN
+#error "mali_jm_chain::tiler_deps has tiler_last in its low half"
+#endif
+
+/* Dependency 2 of a job of the run that goes in next. */
+static inline uint16_t
+mali_jm_chain_dep2(const struct mali_jm_chain *c)
+{
+   return c->tiler_next;
+}
+
+/* After a tiler-side job of index `index` went in (index < UINT16_MAX):
+ * the last one, and the next job of the run does not depend on it. */
+static inline void
+mali_jm_chain_tiler(struct mali_jm_chain *c, uint32_t index)
+{
+   c->tiler_deps = index;
+}
+
+/* The next tiler-side job depends on the last one: around a job of
+ * another type than the run's. */
+static inline void
+mali_jm_chain_break(struct mali_jm_chain *c)
+{
+   c->tiler_next = c->tiler_last;
+}
+
+/*
  * The link half of mali_jm_cmd_add_job, for writers that pack the header
  * themselves (the draws copy whole jobs from a cached template): job, whose
- * header already has Index = `index` (taken with ++c->index) and, for a
- * tiler-side job, Dependency 2 = c->tiler_dep from before this call, goes
- * behind the chain's last job. Stores the job's address into the previous
- * header's Next; reads no command memory. The caller notes the header for
- * re-submission (mali_jm_cmd_note_reset) and handles c->pending first.
+ * header already has its Index (taken with ++c->index) and Dependency 2
+ * (mali_jm_chain_dep2), goes behind the chain's last job. Stores the job's
+ * address into the previous header's Next; reads no command memory. The
+ * caller records a tiler-side job (mali_jm_chain_tiler), notes the header
+ * for re-submission (mali_jm_cmd_note_reset) and handles c->pending first.
  */
 static inline void
-mali_jm_chain_link(struct mali_jm_chain *c, struct mali_ptr job, uint16_t index, bool tiler_side)
+mali_jm_chain_link(struct mali_jm_chain *c, struct mali_ptr job)
 {
    if (c->prev_next)
       memcpy(c->prev_next, &job.gpu, sizeof(job.gpu));
@@ -672,8 +739,6 @@ mali_jm_chain_link(struct mali_jm_chain *c, struct mali_ptr job, uint16_t index,
       c->first = job.gpu;
    c->prev_next = (uint32_t *)((uint8_t *)job.cpu + 24);
    c->jobs++;
-   if (tiler_side)
-      c->tiler_dep = index;
 }
 
 #if PAN_ARCH < 9

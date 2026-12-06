@@ -364,11 +364,14 @@ emit_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c)
       job = mali_cmd_alloc(cmd, pan_size(MALLOC_VERTEX_JOB), 128);
       if (!job.cpu)
          return false;
-      const uint16_t index = ++c->index;
-      t->w[TW_HDR_TYPE_INDEX] = t->hdr4 | (uint32_t)index << 16;
-      t->w[TW_HDR_DEPS] = (uint32_t)c->tiler_dep << 16;   /* Dependency 2 */
+      /* Below UINT16_MAX (the test above): no truncation to 16 bits. */
+      const uint32_t index = c->index + 1u;
+      c->index = (uint16_t)index;
+      t->w[TW_HDR_TYPE_INDEX] = t->hdr4 | index << 16;
+      t->w[TW_HDR_DEPS] = (uint32_t)mali_jm_chain_dep2(c) << 16;
       copy_job(job.cpu, t->w);
-      mali_jm_chain_link(c, job, index, true);
+      mali_jm_chain_link(c, job);
+      mali_jm_chain_tiler(c, index);
       if (unlikely(cmd->jm.resubmit))
          mali_jm_cmd_note_reset(cmd, job.cpu, NULL, 16);
    } else {
@@ -492,7 +495,7 @@ draw_slow(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
  * shader's resource table, or makes the job a Null job when the draw draws
  * nothing or is past the draw count. The draw's job goes into the chain as
  * a Not Started job that depends on the patch job (Dependency 1), on the
- * tiler side as every Malloc Vertex job (Dependency 2 the previous one),
+ * tiler side as every Malloc Vertex job, in their run (mali_jm_chain_dep2),
  * and the patch job has Suppress Prefetch, so the job manager reads the
  * draw's job after the patch job is done.
  *
@@ -628,9 +631,10 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
    }
    const uint16_t index = ++c->index;
    w[TW_HDR_TYPE_INDEX] = (t->hdr4 & ~0xfeu) | (uint32_t)index << 16;   /* Not Started */
-   w[TW_HDR_DEPS] = patch | (uint32_t)c->tiler_dep << 16;
+   w[TW_HDR_DEPS] = patch | (uint32_t)mali_jm_chain_dep2(c) << 16;
    copy_job(job.cpu, w);
-   mali_jm_chain_link(c, job, index, true);
+   mali_jm_chain_link(c, job);
+   mali_jm_chain_tiler(c, index);
    if (unlikely(cmd->jm.resubmit)) {
       mali_jm_cmd_note_reset(cmd, job.cpu, NULL, 16);
       mali_jm_cmd_note_reset(cmd, (uint8_t *)job.cpu + TW_VARRAY * 4, &w[TW_VARRAY], 12);

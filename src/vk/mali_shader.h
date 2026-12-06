@@ -97,11 +97,9 @@ struct mali_gfx_draw_sysvals {
       mali_aligned_u64 geometry_params;
       mali_aligned_u64 tess_params;
    } poly;
-   /* The depth bounds test of a fragment shader that has it (mali_shader.c,
-    * "Depth bounds"): the bounds, or -inf and +inf when the test is off. */
-   struct {
-      float min, max;
-   } depth_bounds;
+   /* Unused. Without it the struct is 24 bytes and the draw takes more
+    * host instructions: 5 a draw on v7, 1 on v10 and v11. */
+   uint32_t spare[2];
 } __attribute__((aligned(8)));
 
 struct mali_graphics_sysvals {

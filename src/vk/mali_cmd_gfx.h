@@ -427,8 +427,7 @@ struct mali_gfx_draw_state {
 
    /* System values kept here as the shaders read them: the last
     * geometry-shader draw's libpoly parameter blocks, which its
-    * rasterization shader reads (mali_cmd_draw.c draw_gs), and the bound
-    * pipeline's depth bounds (mali_gfx_update_dirty). */
+    * rasterization shader reads (mali_cmd_draw.c draw_gs). */
    struct mali_gfx_draw_sysvals sysvals;
 
    /* The mali_gfx_bind table keys of the tables in SRT_0 and SRT_2. */

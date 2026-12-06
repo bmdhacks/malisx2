@@ -96,6 +96,9 @@ struct mali_jm_chain {
    uint64_t first;          /* GPU VA of the first job; 0: empty */
    uint32_t *prev_next;     /* CPU pointer to the last header's Next (written only) */
    uint16_t index;          /* last job index (Mesa's scheme: unique, increasing) */
+   /* Jobs of the run since the last one that the next depends on
+    * (mali_jm_chain_tiler, at an overlap level above 0). */
+   uint8_t tiler_run;
    /* The tiler-side jobs so far (mali_jm_chain_dep2): the index of the
     * last one, and the Dependency 2 of the next one, 0 while the jobs of
     * the run overlap. A draw sets both with one 32-bit store. */
@@ -106,9 +109,6 @@ struct mali_jm_chain {
       };
       uint32_t tiler_deps;
    };
-   /* Jobs of the run since the last one that the next depends on
-    * (mali_jm_chain_tiler, at an overlap level above 0). */
-   uint8_t tiler_run;
    uint32_t jobs;
    uint8_t pending;         /* MALI_JM_PENDING_* */
    /* The chain writes system timestamps: its atom asks for PERMON, without

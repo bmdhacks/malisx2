@@ -9,10 +9,25 @@
  *
  * Output directory layout:
  *
- *   manifest.json        what was measured and where it is; rewritten when
- *                        a file is added or rotated out and at the end
+ *   manifest.json        what was measured and where it is: written when
+ *                        the device is made (the clock and its
+ *                        calibration), at an event such as device loss,
+ *                        when the submit window closes, and at the end
+ *                        (the list of files)
  *   timing-NNNN.csv      timing rows, `chunk` submits per file
- *   csf-SSSSSSSS.bin     one capture per submit (recorder.c)
+ *   csf-SSSSSSSS.bin     one capture per submit (recorder.c; jm-SSSSSSSS.bin
+ *                        on the job manager, recorder_jm.c)
+ *
+ * The first device of a process to measure into a directory deletes what
+ * an earlier process left there (timing files, captures, the manifest):
+ * file numbers start at 0 in every process and a ring deletes only its own
+ * files, so old files would otherwise sit among the new ones under the
+ * same names. Later devices of the same process go on with its file
+ * numbers. The manifest is not rewritten on every rotation: a run that
+ * ends without destroying its device (a crash, an app the system kills)
+ * keeps the one from its start, which has what reading the rows needs and
+ * says "complete": false; the directory holds only its files, so the
+ * directory lists them.
  *
  * With ring=N at most N timing files and N captures are kept: the oldest
  * is deleted when a new one would exceed that, and the manifest marks it
@@ -27,6 +42,7 @@
 
 #include "mali_measure.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -290,8 +306,8 @@ make_dirs(const char *path)
    return mkdir(buf, 0775) == 0 || errno == EEXIST;
 }
 
-bool
-mali_measure_window(struct mali_measure *m, uint64_t seqno)
+static bool
+in_window(const struct mali_measure *m, uint64_t seqno)
 {
    if (seqno < m->cfg.start)
       return false;
@@ -300,6 +316,21 @@ mali_measure_window(struct mali_measure *m, uint64_t seqno)
    if (m->cfg.trigger[0] && access(m->cfg.trigger, F_OK) != 0)
       return false;
    return true;
+}
+
+bool
+mali_measure_window(struct mali_measure *m, uint64_t seqno)
+{
+   if (seqno == m->window_seqno)
+      return m->window_open;
+   const bool open = in_window(m, seqno);
+   /* The window closed (count reached, trigger file gone): what it
+    * measured is complete, so the manifest lists it. */
+   if (m->window_open && !open)
+      mali_measure_write_manifest(m);
+   m->window_seqno = seqno;
+   m->window_open = open;
+   return open;
 }
 
 static void
@@ -332,11 +363,68 @@ ring_trim(struct mali_measure *m, bool capture)
    }
 }
 
+/* The output directory this process measures into, once cleared, and the
+ * number of its next timing file (shared by the process's devices). */
+static simple_mtx_t dir_lock = SIMPLE_MTX_INITIALIZER;
+static char dir_cleared[sizeof(((struct mali_measure_config *)0)->dir)];
+static uint32_t dir_next_timing;
+
+static bool
+name_is(const char *n, const char *prefix, const char *suffix)
+{
+   const size_t lp = strlen(prefix), ls = strlen(suffix), ln = strlen(n);
+   return ln > lp + ls && !strncmp(n, prefix, lp) && !strcmp(n + ln - ls, suffix);
+}
+
+/* Delete what an earlier process left in dir (the file comment), the
+ * first time this process measures into it. */
+static void
+clear_leftovers(const char *dir)
+{
+   simple_mtx_lock(&dir_lock);
+   if (!strcmp(dir_cleared, dir)) {
+      simple_mtx_unlock(&dir_lock);
+      return;
+   }
+   snprintf(dir_cleared, sizeof(dir_cleared), "%s", dir);
+   dir_next_timing = 0;
+   simple_mtx_unlock(&dir_lock);
+
+   DIR *d = opendir(dir);
+   if (!d)
+      return;
+   unsigned n = 0;
+   struct dirent *e;
+   while ((e = readdir(d))) {
+      const char *name = e->d_name;
+      if (!name_is(name, "timing-", ".csv") && !name_is(name, "csf-", ".bin") &&
+          !name_is(name, "jm-", ".bin") && strcmp(name, "manifest.json") &&
+          strcmp(name, "manifest.json.tmp"))
+         continue;
+      char path[600];
+      if (snprintf(path, sizeof(path), "%s/%s", dir, name) < (int)sizeof(path) &&
+          unlink(path) == 0)
+         n++;
+   }
+   closedir(d);
+   if (n)
+      mesa_logi("malisx2: measurement: removed %u files of an earlier run from %s", n, dir);
+}
+
+static uint32_t
+next_timing_number(void)
+{
+   simple_mtx_lock(&dir_lock);
+   const uint32_t i = dir_next_timing++;
+   simple_mtx_unlock(&dir_lock);
+   return i;
+}
+
 static struct mali_measure_file *
 open_timing_file(struct mali_measure *m, uint64_t seqno)
 {
    struct mali_measure_file f = {.first_submit = seqno, .last_submit = seqno};
-   snprintf(f.name, sizeof(f.name), "timing-%04u.csv", m->timing_index++);
+   snprintf(f.name, sizeof(f.name), "timing-%04u.csv", next_timing_number());
    char path[600];
    mali_measure_path(m, f.name, path, sizeof(path));
    m->timing = mali_measure_fopen(&m->cfg, path, "w");
@@ -349,7 +437,6 @@ open_timing_file(struct mali_measure *m, uint64_t seqno)
    util_dynarray_append_typed(&m->files, struct mali_measure_file, f);
    m->live_timing++;
    ring_trim(m, false);
-   mali_measure_write_manifest(m);
    return util_dynarray_top_ptr(&m->files, struct mali_measure_file);
 }
 
@@ -494,7 +581,6 @@ mali_measure_add_capture(struct mali_measure *m, const char *name, uint64_t seqn
    m->live_captures++;
    m->captures++;
    ring_trim(m, true);
-   mali_measure_write_manifest(m);
 }
 
 static void
@@ -525,6 +611,9 @@ mali_measure_write_manifest(struct mali_measure *m)
    }
 
    fprintf(fp, "{\n  \"format\": \"malisx2-measure 1\",\n");
+   /* false until the device is destroyed: the list of files below may
+    * then be short, and the directory has the run's files. */
+   fprintf(fp, "  \"complete\": %s,\n", m->complete ? "true" : "false");
    fprintf(fp, "  \"driver\": \"%s %s\",\n", MALI_VERSION_STRING, MALI_GIT_SHA);
    fprintf(fp, "  \"gpu_product_id\": \"0x%04x\",\n", (unsigned)m->dev->kbase->props.product_id);
    fprintf(fp, "  \"pid\": %d,\n  \"config\": ", (int)getpid());
@@ -581,6 +670,7 @@ mali_measure_init(struct mali_device *dev)
       mesa_loge("malisx2: measurement off: cannot create %s: %s", cfg.dir, strerror(errno));
       return;
    }
+   clear_leftovers(cfg.dir);
 
    struct mali_measure *m = calloc(1, sizeof(*m));
    if (!m)
@@ -625,6 +715,7 @@ mali_measure_finish(struct mali_device *dev)
       fclose(m->timing);
       m->timing = NULL;
    }
+   m->complete = true;
    mali_measure_write_manifest(m);
    pthread_mutex_unlock(&m->lock);
 

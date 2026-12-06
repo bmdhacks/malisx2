@@ -174,7 +174,6 @@ struct mali_measure {
 
    /* Output. */
    FILE *timing;             /* the open timing file, or NULL */
-   uint32_t timing_index;    /* number of the next timing file */
    uint64_t timing_first;    /* first submit that belongs in the open file */
    struct util_dynarray files;   /* struct mali_measure_file, in order */
    uint32_t live_timing, live_captures;   /* files not rotated out */
@@ -183,6 +182,11 @@ struct mali_measure {
    uint64_t rows, rows_missing, rows_reordered, dropped;
    struct util_dynarray events;  /* char *, e.g. device loss */
    bool write_failed;
+   bool complete;            /* the device is being destroyed: the manifest's
+                                list of files is whole */
+   /* mali_measure_window's answer for submit window_seqno. */
+   uint64_t window_seqno;
+   bool window_open;
 };
 
 /* From vkCreateDevice, after the kbase context exists and before the

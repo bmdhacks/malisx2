@@ -509,6 +509,7 @@ build_tess_nir(struct mali_device *dev, enum mali_meta_shader m)
       [MALI_META_TESS_RECORD_FINISH_QUADS] = "mali_tess_record_finish_quads",
       [MALI_META_TESS_EMIT_TRIANGLES] = "mali_tess_emit_triangles",
       [MALI_META_TESS_EMIT_QUADS] = "mali_tess_emit_quads",
+      [MALI_META_GS_SETUP_INDIRECT] = "mali_gs_setup_indirect",
    };
    const nir_shader_compiler_options *options =
       MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_COMPUTE);
@@ -713,7 +714,7 @@ get_meta_dev(struct mali_device *dev, enum mali_meta_shader m)
                            ? build_polygon_lines_nir(dev)
 #endif
 #if MALI_WITH_POLY && PAN_ARCH >= 10
-                        : m >= MALI_META_TESS_COUNT_ISOLINES && m <= MALI_META_TESS_EMIT_QUADS
+                        : m >= MALI_META_TESS_COUNT_ISOLINES && m <= MALI_META_GS_SETUP_INDIRECT
                            ? build_tess_nir(dev, m)
 #endif
                            : build_meta_nir(dev, m);

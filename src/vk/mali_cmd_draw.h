@@ -487,4 +487,34 @@ viewport_pass_begin(struct mali_cmd_buffer *cmd, uint32_t i)
    d->dirty |= MALI_GFX_DIRTY_VIEWPORT | MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU;
 }
 
+/* Byte offset in a shader's FAU block of the word holding first_vertex
+ * and base_instance, -1 if the shader reads neither (indirect draws,
+ * mali_cmd_draw_indirect.c and mali_cmd_draw.c). */
+static inline int
+vs_draw_sysval_offset(const struct mali_shader *vs)
+{
+   const unsigned w = offsetof(struct mali_graphics_sysvals, vs.first_vertex) / MALI_FAU_WORD_SIZE;
+   if (!BITSET_TEST(vs->fau.used_sysvals, w))
+      return -1;
+   unsigned rank = 0;
+   for (unsigned i = 0; i < w; i++)
+      rank += BITSET_TEST(vs->fau.used_sysvals, i);
+   return rank * MALI_FAU_WORD_SIZE;
+}
+
+/* The per-instance attributes whose offset depends on firstInstance. */
+static inline uint32_t
+instance_attribs(const struct mali_gfx_draw_state *d)
+{
+   const struct vk_vertex_input_state *vi = d->vi;
+   uint32_t mask = 0;
+   u_foreach_bit(i, vi->attributes_valid & BITFIELD_MASK(MALI_MAX_VS_ATTRIBS)) {
+      const uint32_t binding = vi->attributes[i].binding;
+      if (vi->bindings[binding].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE &&
+          d->vi_strides[binding])
+         mask |= BITFIELD_BIT(i);
+   }
+   return mask;
+}
+
 #endif

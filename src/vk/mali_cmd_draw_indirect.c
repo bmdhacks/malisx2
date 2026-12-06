@@ -45,35 +45,6 @@ static_assert(offsetof(struct mali_graphics_sysvals, vs.base_instance) ==
 static_assert(MALI_IDVS_SR_INSTANCE_OFFSET == MALI_IDVS_SR_VERTEX_OFFSET + 1,
               "INSTANCE_OFFSET follows VERTEX_OFFSET");
 
-/* Byte offset in the vertex FAU block of the word holding first_vertex and
- * base_instance, -1 if the shader reads neither. */
-static int
-vs_draw_sysval_offset(const struct mali_shader *vs)
-{
-   const unsigned w = offsetof(struct mali_graphics_sysvals, vs.first_vertex) / MALI_FAU_WORD_SIZE;
-   if (!BITSET_TEST(vs->fau.used_sysvals, w))
-      return -1;
-   unsigned rank = 0;
-   for (unsigned i = 0; i < w; i++)
-      rank += BITSET_TEST(vs->fau.used_sysvals, i);
-   return rank * MALI_FAU_WORD_SIZE;
-}
-
-/* The per-instance attributes whose offset depends on firstInstance. */
-static uint32_t
-instance_attribs(const struct mali_gfx_draw_state *d)
-{
-   const struct vk_vertex_input_state *vi = d->vi;
-   uint32_t mask = 0;
-   u_foreach_bit(i, vi->attributes_valid & BITFIELD_MASK(MALI_MAX_VS_ATTRIBS)) {
-      const uint32_t binding = vi->attributes[i].binding;
-      if (vi->bindings[binding].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE &&
-          d->vi_strides[binding])
-         mask |= BITFIELD_BIT(i);
-   }
-   return mask;
-}
-
 /* acc += fi * stride, mod 2^32, for the fi in a register: the stream has
  * no multiply or shift, so each bit of fi that can change the product is
  * tested and adds stride << bit. v11 tests each bit with AND. */
@@ -386,41 +357,39 @@ draw_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t params, uint32
 
 /*
  * An application's indirect draw with a geometry or tessellation shader:
- * those draws size their buffers and their compute jobs from the counts on
- * the CPU (mali_cmd_draw.c draw_gs, draw_tess), which an indirect draw
- * does not have. Drawn as a plain draw, the evaluation or rasterization
- * shader ran as the vertex shader on the wrong inputs and the device was
- * lost. The command buffer is refused instead: vkEndCommandBuffer returns
- * the error and the GPU never sees the draw.
+ * those draws size their buffers and their compute jobs from the counts,
+ * which a setup kernel reads on the GPU (mali_cmd_draw.c
+ * cmd_draw_poly_indirect). The draws without them pay one test.
  */
 static bool
-indirect_refused(struct mali_cmd_buffer *cmd)
+indirect_poly(struct mali_cmd_buffer *cmd, bool indexed, VkBuffer _buffer, VkDeviceSize offset,
+              VkBuffer count_buffer, VkDeviceSize count_offset, uint32_t max_draws,
+              uint32_t stride)
 {
 #if MALI_WITH_POLY
    const struct mali_graphics_pipeline *p = cmd->gfx.draw.pipeline;
    if (unlikely(p && (p->gs || p->tess))) {
-      static bool said;
-      if (!said) {
-         said = true;
-         mesa_loge("malisx2: an indirect draw with a geometry or tessellation shader is not "
-                   "supported; the command buffer is refused");
-      }
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
+      VK_FROM_HANDLE(vk_buffer, count, count_buffer);
+      MALI_PER_ARCH(cmd_draw_poly_indirect)(cmd, indexed, vk_buffer_address(buffer, offset), stride,
+                                            count ? vk_buffer_address(count, count_offset) : 0,
+                                            max_draws);
       return true;
    }
 #else
-   (void)cmd;
+   (void)cmd, (void)indexed, (void)_buffer, (void)offset, (void)count_buffer;
+   (void)count_offset, (void)max_draws, (void)stride;
 #endif
    return false;
 }
 
-/* One indexed draw whose VkDrawIndexedIndirectCommand the GPU writes
- * (tessellation, mali_cmd_draw.c), once per viewport when the evaluation
- * shader writes gl_ViewportIndex. */
+/* One draw whose VkDrawIndexedIndirectCommand or VkDrawIndirectCommand
+ * the GPU writes (geometry shaders and tessellation, mali_cmd_draw.c),
+ * once per viewport when the last stage writes gl_ViewportIndex. */
 void
-MALI_PER_ARCH(cmd_draw_indexed_indirect_one)(struct mali_cmd_buffer *cmd, uint64_t params)
+MALI_PER_ARCH(cmd_draw_indirect_one)(struct mali_cmd_buffer *cmd, bool indexed, uint64_t params)
 {
-   draw_indirect(cmd, true, params, sizeof(VkDrawIndexedIndirectCommand), 0, 1);
+   draw_indirect(cmd, indexed, params, sizeof(VkDrawIndexedIndirectCommand), 0, 1);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -428,7 +397,7 @@ MALI_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                                VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
-   if (indirect_refused(cmd))
+   if (indirect_poly(cmd, false, _buffer, offset, VK_NULL_HANDLE, 0, drawCount, stride))
       return;
    VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
    draw_indirect(cmd, false, vk_buffer_address(buffer, offset), stride, 0, drawCount);
@@ -439,7 +408,7 @@ MALI_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer, VkBuffer _b
                                       VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
-   if (indirect_refused(cmd))
+   if (indirect_poly(cmd, true, _buffer, offset, VK_NULL_HANDLE, 0, drawCount, stride))
       return;
    VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
    draw_indirect(cmd, true, vk_buffer_address(buffer, offset), stride, 0, drawCount);
@@ -452,7 +421,8 @@ MALI_PER_ARCH(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer, VkBuffer _buf
                                     uint32_t stride)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
-   if (indirect_refused(cmd))
+   if (indirect_poly(cmd, false, _buffer, offset, countBuffer, countBufferOffset, maxDrawCount,
+                     stride))
       return;
    VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
    VK_FROM_HANDLE(vk_buffer, count, countBuffer);
@@ -467,7 +437,8 @@ MALI_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer, VkBuff
                                            uint32_t stride)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
-   if (indirect_refused(cmd))
+   if (indirect_poly(cmd, true, _buffer, offset, countBuffer, countBufferOffset, maxDrawCount,
+                     stride))
       return;
    VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
    VK_FROM_HANDLE(vk_buffer, count, countBuffer);

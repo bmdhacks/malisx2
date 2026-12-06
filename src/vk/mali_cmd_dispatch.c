@@ -210,12 +210,17 @@ MALI_PER_ARCH(cmd_vt_dispatch_shader)(struct mali_cmd_buffer *cmd, const struct 
 
 /* The same with the resource table and FAU block given: a shader compiled
  * against the graphics system values (the geometry shader's compute
- * shaders, mali_cmd_draw.c). */
-void
-MALI_PER_ARCH(cmd_vt_dispatch)(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
-                               uint64_t srt, uint64_t fau, const uint32_t groups[3])
+ * shaders, mali_cmd_draw.c). With `indirect`, the workgroup counts are the
+ * three words there, which a job before this one wrote (an indirect draw
+ * with a geometry shader or tessellation): loaded into JOB_SIZE, and no
+ * job when one of them is 0. Such shaders do not read num_work_groups. */
+static void
+vt_dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs, uint64_t srt, uint64_t fau,
+            const uint32_t groups[3], uint64_t indirect)
 {
-   if (!cs || !cs->spd[MALI_SPD_MAIN] || !groups[0] || !groups[1] || !groups[2])
+   if (!cs || !cs->spd[MALI_SPD_MAIN])
+      return;
+   if (!indirect && (!groups[0] || !groups[1] || !groups[2]))
       return;
    const struct mali_thread_props tp = mali_thread_props(cmd->dev);
    uint64_t tsd = mali_compute_tsd_in(cmd, cs, &tp, groups, true);
@@ -241,9 +246,16 @@ MALI_PER_ARCH(cmd_vt_dispatch)(struct mali_cmd_buffer *cmd, const struct mali_sh
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_X), 0);
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_Y), 0);
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_Z), 0);
-   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_X), groups[0]);
-   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Y), groups[1]);
-   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Z), groups[2]);
+   if (indirect) {
+      const struct cs_index addr = mali_cs_scratch_reg64(b, 0);
+      cs_move64_to(b, addr, indirect);
+      cs_load_to(b, cs_sr_reg_tuple(b, COMPUTE, JOB_SIZE_X, 3), addr, BITFIELD_MASK(3), 0);
+      cs_flush_loads(b);
+   } else {
+      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_X), groups[0]);
+      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Y), groups[1]);
+      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Z), groups[2]);
+   }
    /* On an iterator entry of its own, and waited for alone: the draws
     * before it go on running. The draws after it signal that entry too
     * (barriers wait for every entry). */
@@ -251,7 +263,9 @@ MALI_PER_ARCH(cmd_vt_dispatch)(struct mali_cmd_buffer *cmd, const struct mali_sh
    if (unlikely(cmd->measure) && cmd->measure->draws) {
       mh = mali_measure_begin(cmd, MALI_MEASURE_DISPATCH, MALI_SUBQUEUE_VERTEX_TILER,
                               cmd->dispatches);
-      mali_measure_info(cmd, mh, groups[0], groups[1], groups[2],
+      /* The counts of an indirect job are in memory, not known here. */
+      mali_measure_info(cmd, mh, indirect ? 0 : groups[0], indirect ? 0 : groups[1],
+                        indirect ? 0 : groups[2],
                         cs->cs.local_size[0] * cs->cs.local_size[1] * cs->cs.local_size[2]);
       uint64_t key;
       memcpy(&key, cs->key, sizeof(key));
@@ -261,11 +275,21 @@ MALI_PER_ARCH(cmd_vt_dispatch)(struct mali_cmd_buffer *cmd, const struct mali_sh
    cmd->gfx.render.vt_jobs = true;
 #if PAN_ARCH == 10
    mali_cmd_next_iter_sb(cmd, MALI_SUBQUEUE_VERTEX_TILER);
-   cs_run_compute(b, inc, axis, cs_shader_res_sel(0, 0, 0, 0));
-   cs_wait_slot(b, cmd->cs[MALI_SUBQUEUE_VERTEX_TILER].iter_sb);
 #else
    next_iter_sb(cmd, b);
-   cs_run_compute(b, inc, axis, cs_shader_res_sel(0, 0, 0, 0));
+#endif
+   if (indirect) {
+      const struct cs_index min = mali_cs_scratch_reg32(b, 2);
+      cs_umin32(b, min, cs_sr_reg32(b, COMPUTE, JOB_SIZE_X), cs_sr_reg32(b, COMPUTE, JOB_SIZE_Y));
+      cs_umin32(b, min, min, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Z));
+      cs_if(b, MALI_CS_CONDITION_NEQUAL, min)
+         cs_run_compute(b, inc, axis, cs_shader_res_sel(0, 0, 0, 0));
+   } else {
+      cs_run_compute(b, inc, axis, cs_shader_res_sel(0, 0, 0, 0));
+   }
+#if PAN_ARCH == 10
+   cs_wait_slot(b, cmd->cs[MALI_SUBQUEUE_VERTEX_TILER].iter_sb);
+#else
    cs_wait_indirect(b);
 #endif
    if (unlikely(mh))
@@ -275,6 +299,38 @@ MALI_PER_ARCH(cmd_vt_dispatch)(struct mali_cmd_buffer *cmd, const struct mali_sh
    BITSET_ZERO(cmd->gfx.draw.regs_valid);
    cmd->gfx.draw.dirty |= MALI_GFX_DIRTY_ALL;
    cmd->dispatches++;
+}
+
+void
+MALI_PER_ARCH(cmd_vt_dispatch)(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
+                               uint64_t srt, uint64_t fau, const uint32_t groups[3])
+{
+   vt_dispatch(cmd, cs, srt, fau, groups, 0);
+}
+
+void
+MALI_PER_ARCH(cmd_vt_dispatch_indirect)(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
+                                        uint64_t srt, uint64_t fau, uint64_t groups)
+{
+   vt_dispatch(cmd, cs, srt, fau, NULL, groups);
+}
+
+/* cmd_vt_dispatch_shader with the workgroup counts at `groups`. */
+void
+MALI_PER_ARCH(cmd_vt_dispatch_shader_indirect)(struct mali_cmd_buffer *cmd,
+                                               const struct mali_shader *cs, const void *push,
+                                               uint32_t push_size, uint64_t groups)
+{
+   const uint32_t base[3] = {0, 0, 0}, one[3] = {1, 1, 1};
+   if (!cs || !cs->spd[MALI_SPD_MAIN])
+      return;
+   /* The counts the FAU block holds are not read (the tessellator's
+    * kernels use the global invocation ID). */
+   uint64_t fau = mali_compute_fau(cmd, cs, push, push_size, base, one);
+   uint64_t srt = mali_compute_res_table(cmd, cs, NULL, NULL, 0);
+   if (vk_command_buffer_has_error(&cmd->vk) || !srt || (cs->fau.total_count && !fau))
+      return;
+   vt_dispatch(cmd, cs, srt, fau, NULL, groups);
 }
 
 void

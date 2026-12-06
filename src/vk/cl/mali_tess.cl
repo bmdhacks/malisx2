@@ -15,6 +15,7 @@
 
 #include "poly/geometry.h"
 #include "mali_tessellator.h"
+#include "mali_poly_indirect.h"
 
 /* Counting: an invocation per patch. Writing: MALI_TESS_THREADS per patch,
  * which share its points and stitches (mali_tessellator.h), each in a warp
@@ -205,3 +206,117 @@ mali_tess_finish(global struct poly_tess_params *p)
    }
 TESS_RECORD_FINISH_KERNEL(mali_tess_record_finish_triangles, poly_tess_tri_process)
 TESS_RECORD_FINISH_KERNEL(mali_tess_record_finish_quads, poly_tess_quad_process)
+
+/* ---------------------------------------------------------------------- */
+/* Indirect draws (mali_poly_indirect.h)                                   */
+
+/* The command: its counts, its first index (or vertex), the first vertex
+ * as the vertex shader sees it, and its first instance; all 0 for a
+ * command past the count buffer's count. */
+struct poly_cmd {
+   uint count, instances, first, first_vertex, first_instance;
+};
+
+static struct poly_cmd
+poly_indirect_command(global struct mali_poly_indirect *a)
+{
+   struct poly_cmd c = {0, 0, 0, 0, 0};
+   if (a->count && a->draw_index >= min(*(global uint *)(uintptr_t)a->count, a->max_draws))
+      return c;
+   global uint *d = (global uint *)(uintptr_t)a->draw;
+   c.count = d[0];
+   c.instances = d[1];
+   c.first = d[2];
+   c.first_vertex = a->index_size_B ? d[3] : d[2];
+   c.first_instance = a->index_size_B ? d[4] : d[3];
+   return c;
+}
+
+/* No job runs and nothing is drawn, until set. */
+static void
+poly_indirect_clear(global struct mali_poly_indirect *a)
+{
+   for (uint i = 0; i < 4; i++) {
+      for (uint j = 0; j < 4; j++)
+         a->grid[i][j] = 0;
+   }
+   for (uint i = 0; i < 5; i++)
+      a->draw_out[i] = 0;
+}
+
+static void
+poly_indirect_grid(global struct mali_poly_indirect *a, uint row, uint x, uint y)
+{
+   a->grid[row][0] = x;
+   a->grid[row][1] = y;
+   a->grid[row][2] = 1;
+}
+
+/* The vertex shader's side of the draw: first vertex and base instance in
+ * the FAU blocks, per-instance attribute offsets, the index buffer from the
+ * first index on, and its output buffer. */
+static void
+poly_indirect_vertex(global struct mali_poly_indirect *a, global struct poly_vertex_params *vp,
+                     global struct poly_heap *heap, struct poly_cmd c)
+{
+   for (uint i = 0; i < 2; i++) {
+      global uint *s = (global uint *)(uintptr_t)a->sysvals[i];
+      if (s) {
+         s[0] = c.first_vertex;
+         s[1] = c.first_instance;
+      }
+   }
+   for (uint i = 0; i < 16; i++) {
+      if (a->attrib_mask & (1u << i)) {
+         global uint *o = (global uint *)(uintptr_t)(a->attribs + i * MALI_POLY_ATTRIB_STRIDE);
+         *o = a->attrib_offset[i] + c.first_instance * a->attrib_stride[i];
+      }
+   }
+
+   poly_vertex_params_set_draw(vp, c.count, c.instances);
+   if (a->index_size_B) {
+      vp->index_buffer =
+         poly_index_buffer(a->index_buffer, a->index_buffer_range_el, c.first, a->index_size_B, a->sink);
+      vp->index_buffer_range_el = poly_index_buffer_range_el(a->index_buffer_range_el, c.first);
+   }
+   uint size = max(c.count * c.instances * util_bitcount64(a->vs_outputs) * 16, 16u);
+   vp->output_buffer = (uintptr_t)heap->base + poly_heap_alloc_offs(heap, size, 16);
+}
+
+/* A geometry shader (mali_cmd_draw.c draw_gs). */
+KERNEL(1)
+mali_gs_setup_indirect(global struct mali_poly_indirect *a)
+{
+   global struct poly_vertex_params *vp = (global struct poly_vertex_params *)(uintptr_t)a->vp;
+   global struct poly_geometry_params *gp =
+      (global struct poly_geometry_params *)(uintptr_t)a->params;
+   global struct poly_heap *heap = (global struct poly_heap *)(uintptr_t)a->heap;
+   struct poly_cmd c = poly_indirect_command(a);
+   poly_indirect_clear(a);
+
+   enum mesa_prim prim = (enum mesa_prim)a->prim;
+   uint prims = u_decomposed_prims_for_vertices(prim, c.count);
+   if (!prims || !c.instances)
+      return;
+
+   poly_indirect_vertex(a, vp, heap, c);
+   if (a->fused_slots) {
+      /* One draw of fused_slots vertices per input primitive. */
+      a->draw_out[0] = prims * a->fused_slots;
+      a->draw_out[1] = c.instances;
+      return;
+   }
+   poly_indirect_grid(a, MALI_POLY_GRID_VS, (c.count + 63) / 64, c.instances);
+   poly_indirect_grid(a, MALI_POLY_GRID_STAGE, (prims + 63) / 64, c.instances);
+
+   poly_geometry_params_set_draw(gp, prim, (enum poly_gs_shape)a->shape, a->max_indices, c.count,
+                                 c.instances);
+   a->draw_out[0] = gp->draw.index_count;
+   a->draw_out[1] = gp->draw.instance_count;
+   if (a->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      /* The index buffer the draw reads is the heap's. */
+      uint offs = poly_heap_alloc_offs(heap, gp->draw.index_count * 4, 16);
+      gp->output_index_buffer = (global uint *)(heap->base + offs);
+      a->draw_out[2] = offs / 4;
+   }
+}

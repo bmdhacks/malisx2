@@ -332,11 +332,25 @@ void mali_cmd_frag_flush_pending(struct mali_cmd_buffer *cmd);
 MALI_PER_CSF_ARCH_DECL(void, cmd_vt_dispatch_shader,
                        (struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
                         const void *push, uint32_t push_size, const uint32_t groups[3]));
-MALI_PER_CSF_ARCH_DECL(void, cmd_draw_indexed_indirect_one,
-                       (struct mali_cmd_buffer *cmd, uint64_t params));
+/* One draw whose command the GPU writes (mali_cmd_draw_indirect.c). */
+MALI_PER_CSF_ARCH_DECL(void, cmd_draw_indirect_one,
+                       (struct mali_cmd_buffer *cmd, bool indexed, uint64_t params));
 MALI_PER_CSF_ARCH_DECL(void, cmd_vt_dispatch,
                        (struct mali_cmd_buffer *cmd, const struct mali_shader *cs, uint64_t srt,
                         uint64_t fau, const uint32_t groups[3]));
+/* The same two with the workgroup counts in memory, at `groups`. */
+MALI_PER_CSF_ARCH_DECL(void, cmd_vt_dispatch_indirect,
+                       (struct mali_cmd_buffer *cmd, const struct mali_shader *cs, uint64_t srt,
+                        uint64_t fau, uint64_t groups));
+MALI_PER_CSF_ARCH_DECL(void, cmd_vt_dispatch_shader_indirect,
+                       (struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
+                        const void *push, uint32_t push_size, uint64_t groups));
+/* An indirect draw with a geometry shader or tessellation
+ * (mali_cmd_draw.c): max_draws commands stride bytes apart from params,
+ * the ones below the count at count_va when that is not 0. */
+MALI_PER_CSF_ARCH_DECL(void, cmd_draw_poly_indirect,
+                       (struct mali_cmd_buffer *cmd, bool indexed, uint64_t params,
+                        uint32_t stride, uint64_t count_va, uint32_t max_draws));
 
 /* Compute dispatch (mali_cmd_dispatch.c) and the internal copy shaders
  * (mali_cmd_copy.c): mali_cmd_gfx.h, shared with the job-manager back

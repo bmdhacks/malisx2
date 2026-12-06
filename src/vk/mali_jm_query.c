@@ -122,10 +122,13 @@ query_views(const struct mali_cmd_buffer *cmd)
  * A stamp on the fragment chain also waits for vtc work recorded after it
  * in the same batch. When a pass's Fragment job is ahead of it in its
  * fragment atom that changes nothing: that job waits for all of the vtc
- * atom too, and the stamp reads its end. Otherwise (a stamp at the start
- * of a command buffer, or after compute work) the stamp would be late, so
- * the batch ends after it. A batch with no vtc chain of its own waits for
- * the newest vtc atom instead (frag_after_vtc).
+ * atom too, and the stamp reads its end. A stamp with no Fragment job
+ * ahead of it (at the start of a command buffer, after compute work) reads
+ * late by that vtc work. Arm's driver gives such a stamp an atom of its
+ * own; ending the batch there would do the same, but ARMSX2's frame starts
+ * with such a stamp, and the extra vtc atom it made for the uploads that
+ * follow cost 0.5 % of frame time on the G57 at 2x. A batch with no vtc
+ * chain of its own waits for the newest vtc atom (frag_after_vtc).
  */
 static bool
 stage_on_vtc(VkPipelineStageFlags2 stage)
@@ -150,21 +153,12 @@ stamp(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, uint64_t val, uint64
           mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64, avail, 1, true);
 }
 
-/* After a stamp on the fragment chain: the batch ends unless a pass's
- * Fragment job is ahead of it in the same atom (see above). A pass counts
- * in mali_jm_batch::passes once its Fragment jobs are written, so with one
- * fragment segment in the batch they are in the stamp's. With more (a
- * fragment barrier on a GPU whose fragment slot runs no Cache Flush jobs)
- * the batch ends. */
+/* After a stamp on the fragment chain (see above). */
 static void
-end_batch_at_stamp(struct mali_cmd_buffer *cmd)
+stamp_frag_done(struct mali_cmd_buffer *cmd)
 {
-   struct mali_jm_batch *b = &cmd->jm.cur;
-   if (b->passes && b->frag_count == 1)
-      return;
-   if (!b->vtc.jobs)
-      b->frag_after_vtc = true;
-   mali_jm_cmd_batch_close(cmd);
+   if (!cmd->jm.cur.vtc.jobs)
+      cmd->jm.cur.frag_after_vtc = true;
 }
 
 /* The stage is a 64-bit mask (VK_KHR_synchronization2): the stages that
@@ -208,7 +202,7 @@ MALI_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStage
 
    struct mali_jm_chain *c = mali_jm_cmd_frag(cmd, false);
    if (c && stamp(cmd, c, mali_query_val_va(pool, query), mali_query_avail_va(pool, query)))
-      end_batch_at_stamp(cmd);
+      stamp_frag_done(cmd);
 }
 
 /* The 1.0 form. A VkPipelineStageFlagBits value is the same bits as the
@@ -274,7 +268,7 @@ MALI_PER_ARCH(cmd_oq_pass_end)(struct mali_cmd_buffer *cmd)
    }
    util_dynarray_clear(&cmd->jm.oq_done);
    if (ok && ts)
-      end_batch_at_stamp(cmd);
+      stamp_frag_done(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -348,6 +348,12 @@ MALI_PER_CSF_ARCH_DECL(void, cmd_vt_dispatch_shader_indirect,
 /* An indirect draw with a geometry shader or tessellation
  * (mali_cmd_draw.c): max_draws commands stride bytes apart from params,
  * the ones below the count at count_va when that is not 0. */
+struct mali_draw_info;
+/* A draw with tessellation and a geometry shader (mali_cmd_draw_poly.c),
+ * and the tessellator's heap it shares with mali_cmd_draw.c. */
+MALI_PER_CSF_ARCH_DECL(void, cmd_draw_tess_gs,
+                       (struct mali_cmd_buffer *cmd, const struct mali_draw_info *di));
+MALI_PER_CSF_ARCH_DECL(uint64_t, cmd_poly_heap, (struct mali_cmd_buffer *cmd));
 MALI_PER_CSF_ARCH_DECL(void, cmd_draw_poly_indirect,
                        (struct mali_cmd_buffer *cmd, bool indexed, uint64_t params,
                         uint32_t stride, uint64_t count_va, uint32_t max_draws));

@@ -238,7 +238,8 @@ endif
 _vk_csf_files = files(
   'vk/mali_cmd_buffer.c', 'vk/mali_cmd_dispatch.c', 'vk/mali_cmd_event.c',
   'vk/mali_cmd_query.c', 'vk/mali_query.c',
-  'vk/mali_cmd_draw.c', 'vk/mali_cmd_draw_indirect.c', 'vk/mali_cmd_render.c',
+  'vk/mali_cmd_draw.c', 'vk/mali_cmd_draw_indirect.c', 'vk/mali_cmd_draw_poly.c',
+  'vk/mali_cmd_render.c',
   'vk/mali_queue.c', 'vk/mali_sync.c', 'vk/mali_wsi.c',
   'measurement/recorder.c', 'measurement/timing.c',
 )

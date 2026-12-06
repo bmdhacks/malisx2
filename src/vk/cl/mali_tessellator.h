@@ -296,7 +296,17 @@ poly_draw(constant struct poly_tess_params *p, enum poly_tess_mode mode,
       if (patch == 0)
          offset_el = 0;
 
+#ifdef __OPENCL_VERSION__
+      /* Not p->index_buffer: the pass that allocated the buffer wrote it
+       * (mali_tess_finish; the one-workgroup pass of at most 64 patches
+       * does not), and p is read through the constant cache, which may
+       * hold it from before. The draw's first index is in global memory
+       * (as mali_tess.cl tess_stitch reads it). */
+      return (global uint32_t *)((uintptr_t)p->heap->base) +
+             ((global uint32_t *)p->out_draws)[2] + offset_el;
+#else
       return &p->index_buffer[offset_el];
+#endif
    }
 
    return NULL;

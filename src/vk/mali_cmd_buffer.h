@@ -164,12 +164,14 @@ struct mali_cmd_buffer {
     * reset zeroes; freed at destroy). */
    struct mali_push_shadows push_shadow;
 
-   /* The device TLS buffer (dev->tls) the command buffer's jobs use now:
-    * the largest size class it has needed since its last reset. */
+   /* The TLS buffer the command buffer's jobs use now: the largest size
+    * class it has needed since its last reset. tls_bufs: the buffers it
+    * owns (struct mali_tls_buf; mali_cmd_state.c cmd_tls_buffer). */
    struct {
       uint32_t size;        /* per-thread bytes the buffer was sized for */
       uint64_t gpu;
    } tls;
+   struct list_head tls_bufs;
 
    /* WLS of the compute stream's dispatches and of the vertex/tiler
     * stream's (cmd_vt_dispatch). */

@@ -21,6 +21,9 @@
 
 #include "mali_arch.h"
 #include "mali_memory.h"
+#if PAN_ARCH >= 10
+#include "mali_queue.h"
+#endif
 
 /* ---------------------------------------------------------------------- */
 /* Binding                                                                 */
@@ -288,54 +291,148 @@ MALI_PER_ARCH(gfx_fau_fill)(const struct mali_shader *s, const void *sysvals, co
 /* ---------------------------------------------------------------------- */
 /* Thread-local storage                                                    */
 
+/*
+ * Shader TLS buffers come from a device pool and belong to one command
+ * buffer at a time: from the pass or dispatch that first needs the size
+ * class until the command buffer is reset, or, for a ONE_TIME_SUBMIT one,
+ * until the work of the submit that ran it has finished
+ * (cmd_tls_retire). So jobs of different command buffers, which may run
+ * at the same time on different subqueues or queues, never share a stack
+ * buffer, and command buffers an application keeps without resetting them
+ * (RPCS3 keeps 512) hold none once their work is done: memory is bounded
+ * by the submits in flight and MALI_TLS_FREE_MAX spares per class.
+ */
+
+/* The queue has passed b's submit. */
+static bool
+tls_buf_done(struct mali_device *dev, const struct mali_tls_buf *b)
+{
+   return MALI_PER_ARCH(queue_reached)(dev, b->req);
+}
+
+/* With slab_lock held: b goes back to its class's free list, or to the
+ * kernel when the list is full. */
+static void
+tls_buf_put(struct mali_device *dev, struct mali_tls_buf *b)
+{
+   if (dev->tls_free_count[b->cls] < MALI_TLS_FREE_MAX) {
+      list_add(&b->link, &dev->tls_free[b->cls]);
+      dev->tls_free_count[b->cls]++;
+      return;
+   }
+   mali_kbase_free(dev->kbase, &b->bo);
+   free(b);
+}
+
+/* With slab_lock held: the retired buffers whose submits have finished go
+ * back to the free lists. */
+static void
+tls_reap(struct mali_device *dev)
+{
+   list_for_each_entry_safe(struct mali_tls_buf, b, &dev->tls_retired, link) {
+      if (!tls_buf_done(dev, b))
+         continue;
+      list_del(&b->link);
+      tls_buf_put(dev, b);
+   }
+}
+
+/* A buffer of class k for cmd, from the pool or the kernel. NULL on
+ * failure. Bytes: the stride for every thread slot of every core
+ * (pan_get_total_stack_size), with the slot count kbase says TLS must be
+ * allocated for (THREAD_TLS_ALLOC, or the thread count when that register
+ * reads 0: thread_props.tls_alloc, as Arm's driver sizes it) when it is
+ * the larger. */
+static struct mali_tls_buf *
+tls_buf_get(struct mali_device *dev, unsigned k)
+{
+   simple_mtx_lock(&dev->slab_lock);
+   if (list_is_empty(&dev->tls_free[k]) && !list_is_empty(&dev->tls_retired))
+      tls_reap(dev);
+   struct mali_tls_buf *b = NULL;
+   if (!list_is_empty(&dev->tls_free[k])) {
+      b = list_first_entry(&dev->tls_free[k], struct mali_tls_buf, link);
+      list_del(&b->link);
+      dev->tls_free_count[k]--;
+   }
+   simple_mtx_unlock(&dev->slab_lock);
+   if (b)
+      return b;
+
+   b = calloc(1, sizeof(*b));
+   if (!b)
+      return NULL;
+   const struct mali_kbase_gpu_props *props = &dev->kbase->props;
+   const struct mali_thread_props tp = mali_thread_props(dev);
+   /* The hardware indexes the buffer by TLS thread slot, and
+    * THREAD_TLS_ALLOC (the slot count per core) may be larger than the
+    * thread count, which it rounds up to a power of two. The kernel
+    * reports 0 when the register does not exist; the thread count is then
+    * the slot count (Mesa and kbase both fall back the same way). */
+   const unsigned slots =
+      MAX3(tp.max_threads_per_core, props->tls_alloc, props->thread_tls_alloc);
+   /* TLS memory: GPU group 9. */
+   const struct mali_kbase_alloc_info ai = {
+      .size = (uint64_t)(16u << k) * slots * tp.core_id_range,
+      .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_TLS),
+      .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL_TLS,
+   };
+   if (mali_kbase_alloc(dev->kbase, &ai, &b->bo) != MALI_KBASE_SUCCESS) {
+      free(b);
+      return NULL;
+   }
+   b->cls = k;
+   return b;
+}
+
 uint64_t
 MALI_PER_ARCH(cmd_tls_buffer)(struct mali_cmd_buffer *cmd, uint32_t tls_size)
 {
-   /* Per thread: the next power of two of the size, at least 16 bytes; for
-    * every thread slot of every core (pan_get_total_stack_size). */
+   /* Per thread: the next power of two of the size, at least 16 bytes. */
    unsigned per_thread = util_next_power_of_two(ALIGN_POT(tls_size, 16));
    if (per_thread > cmd->tls.size) {
-      /* The device's buffer for this size class. Every job that uses it
-       * gives the same stride (mali_cmd_tls_size_field), so it can serve
-       * every command buffer at once and none holds one of its own. */
-      struct mali_device *dev = cmd->dev;
+      /* A buffer of this size class of the command buffer's own. Every
+       * job that uses it gives its stride (mali_cmd_tls_size_field). A
+       * command buffer whose need grows takes the next class's buffer for
+       * its later jobs and keeps the smaller one for the earlier ones. */
       const unsigned k = util_logbase2(per_thread / 16);
       assert(k < MALI_TLS_CLASSES);
-      struct mali_kbase_bo *bo = &dev->tls[k];
-      simple_mtx_lock(&dev->slab_lock);
-      if (!bo->gpu_va) {
-         const struct mali_thread_props tp = mali_thread_props(dev);
-#if PAN_ARCH >= 10
-         const unsigned slots = tp.max_threads_per_core;
-#else
-         /* On the job manager the hardware indexes the buffer by TLS
-          * thread slot, and THREAD_TLS_ALLOC (the slot count per core) may
-          * be larger than the thread count, which it rounds up to a power
-          * of two. The kernel reports 0 when the register does not exist;
-          * the thread count is then the slot count (Mesa and kbase both
-          * fall back the same way). */
-         const unsigned slots =
-            MAX2(dev->kbase->props.thread_tls_alloc, tp.max_threads_per_core);
-#endif
-         /* TLS memory: GPU group 9. */
-         const struct mali_kbase_alloc_info ai = {
-            .size = (uint64_t)per_thread * slots * tp.core_id_range,
-            .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_TLS),
-            .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL_TLS,
-         };
-         if (mali_kbase_alloc(dev->kbase, &ai, bo) != MALI_KBASE_SUCCESS)
-            *bo = (struct mali_kbase_bo){0};
-      }
-      const uint64_t gpu = bo->gpu_va;
-      simple_mtx_unlock(&dev->slab_lock);
-      if (!gpu) {
+      struct mali_tls_buf *b = tls_buf_get(cmd->dev, k);
+      if (!b) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return 0;
       }
+      list_addtail(&b->link, &cmd->tls_bufs);
       cmd->tls.size = per_thread;
-      cmd->tls.gpu = gpu;
+      cmd->tls.gpu = b->bo.gpu_va;
    }
    return cmd->tls.gpu;
+}
+
+void
+MALI_PER_ARCH(cmd_tls_release)(struct mali_cmd_buffer *cmd)
+{
+   struct mali_device *dev = cmd->dev;
+   simple_mtx_lock(&dev->slab_lock);
+   list_for_each_entry_safe(struct mali_tls_buf, b, &cmd->tls_bufs, link) {
+      list_del(&b->link);
+      tls_buf_put(dev, b);
+   }
+   simple_mtx_unlock(&dev->slab_lock);
+}
+
+void
+MALI_PER_ARCH(cmd_tls_retire)(struct mali_cmd_buffer *cmd, const uint64_t *req, unsigned n)
+{
+   struct mali_device *dev = cmd->dev;
+   simple_mtx_lock(&dev->slab_lock);
+   list_for_each_entry_safe(struct mali_tls_buf, b, &cmd->tls_bufs, link) {
+      memset(b->req, 0, sizeof(b->req));
+      memcpy(b->req, req, MIN2(n, ARRAY_SIZE(b->req)) * sizeof(*req));
+      list_del(&b->link);
+      list_addtail(&b->link, &dev->tls_retired);
+   }
+   simple_mtx_unlock(&dev->slab_lock);
 }
 
 /* ---------------------------------------------------------------------- */

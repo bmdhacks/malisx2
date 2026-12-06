@@ -206,6 +206,8 @@ cmd_release_memory(struct mali_cmd_buffer *cmd)
    cmd->cur_cpu = NULL;
    cmd->cur_gpu = 0;
    cmd->cur_offset = 0;
+   if (!list_is_empty(&cmd->tls_bufs))
+      MALI_PER_ARCH(cmd_tls_release)(cmd);
    cmd->tls.size = 0;
    cmd->tls.gpu = 0;
    cmd->wls = (struct mali_wls_state){0};
@@ -342,6 +344,7 @@ cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    cmd->vk.dynamic_graphics_state.vi = &cmd->dyn_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->dyn_sl;
    list_inithead(&cmd->slabs);
+   list_inithead(&cmd->tls_bufs);
    util_dynarray_init(&cmd->oq_done, NULL);
    init_streams(cmd);
    cmd_reset_state(cmd);

@@ -365,6 +365,25 @@ VK_DEFINE_HANDLE_CASTS(mali_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
  * a shader may use (mali_shader.c). */
 #define MALI_TLS_CLASSES 12
 
+/* Free shader TLS buffers the device keeps per size class. */
+#define MALI_TLS_FREE_MAX 8
+
+/*
+ * A shader TLS buffer (mali_cmd_state.c cmd_tls_buffer): per-thread stride
+ * 16 << cls, for every thread slot of every core. It belongs to one command
+ * buffer from the pass or dispatch that first needs it until that command
+ * buffer is reset, or, for a ONE_TIME_SUBMIT command buffer, until the
+ * work of the submit that ran it has finished (req, the queue progress
+ * mali_queue_reached waits for). Two jobs that can run at the same time
+ * never share one unless they come from one command buffer.
+ */
+struct mali_tls_buf {
+   struct list_head link;
+   struct mali_kbase_bo bo;
+   uint32_t cls;
+   uint64_t req[3];
+};
+
 struct mali_device {
    struct vk_device vk;
 
@@ -402,13 +421,14 @@ struct mali_device {
    /* Free MALI_WLS_SLAB_SIZE slabs for dispatches' shared memory. */
    struct list_head free_wls_slabs;
    unsigned free_wls_slab_count;
-   /* Shader TLS buffers, one per per-thread size class (16 << k bytes per
-    * thread), allocated on first use under slab_lock and freed with the
-    * device. Every command buffer and queue uses the same ones: the
-    * hardware places a thread's stack by core and thread slot, and a slot
-    * runs one thread at a time, so jobs that use one buffer with the same
-    * stride never share a stack, whichever command buffer they came from. */
-   struct mali_kbase_bo tls[MALI_TLS_CLASSES];
+   /* Shader TLS buffers no command buffer owns (struct mali_tls_buf),
+    * under slab_lock: free ones per size class, at most MALI_TLS_FREE_MAX
+    * each, and those whose submit may still be running (tls_retired),
+    * which go back to the free lists once the queue has passed their
+    * req. Freed with the device. */
+   struct list_head tls_free[MALI_TLS_CLASSES];
+   unsigned tls_free_count[MALI_TLS_CLASSES];
+   struct list_head tls_retired;
 
    /* Internal shaders, compiled on first use. */
    simple_mtx_t meta_lock;

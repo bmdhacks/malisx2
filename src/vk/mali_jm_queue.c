@@ -1239,6 +1239,13 @@ submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
             container_of(submit->command_buffers[c], struct mali_cmd_buffer, vk);
          cmd->jm.submitted = true;
          cmd->jm.last_seq = q->seq;
+         /* A ONE_TIME_SUBMIT command buffer cannot run again before it is
+          * reset: its TLS buffers are free once this submission has
+          * completed. */
+         if (!cmd->jm.resubmit && !list_is_empty(&cmd->tls_bufs)) {
+            const uint64_t req[MALI_SYNC_REQ_COUNT] = {q->seq, 0};
+            MALI_PER_ARCH(cmd_tls_retire)(cmd, req, MALI_SYNC_REQ_COUNT);
+         }
       }
 
       /* Binary semaphore waits consume the payload; signals are pending on

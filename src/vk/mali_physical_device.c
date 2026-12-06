@@ -2666,6 +2666,15 @@ physical_device_create(struct mali_instance *instance, const char *path,
             pdev->props.texture_features[0], pdev->props.texture_features[1],
             pdev->props.texture_features[2], pdev->props.texture_features[3],
             pdev->props.raw_texture_features[0]);
+   /* What shader TLS buffers are sized from (mali_cmd_state.c
+    * tls_buf_get): threads per core, the TLS slots per core kbase reports
+    * (THREAD_TLS_ALLOC, and thread_props.tls_alloc, which falls back to
+    * the thread count), and the cores. */
+   mesa_logi("malisx2 TLS sizing: max threads %u (THREAD_MAX_THREADS %u), THREAD_TLS_ALLOC %u, "
+             "tls_alloc %u, shader_present 0x%llx",
+             pdev->props.max_threads, pdev->props.thread_max_threads,
+             pdev->props.thread_tls_alloc, pdev->props.tls_alloc,
+             (unsigned long long)pdev->props.shader_present);
 
    struct vk_features features;
    struct vk_properties props;

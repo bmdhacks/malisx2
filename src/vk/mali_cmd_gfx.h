@@ -580,9 +580,19 @@ MALI_PER_ARCH_DECL(void, fb_fill_tsd,
 /* ---------------------------------------------------------------------- */
 /* mali_cmd_state.c                                                        */
 
-/* The device's TLS buffer for at least tls_size bytes per thread, or the
- * larger one the command buffer already uses (cmd->tls). 0 on failure. */
+/* A TLS buffer of the command buffer's own for at least tls_size bytes per
+ * thread, or the larger one it already uses (cmd->tls). 0 on failure. */
 MALI_PER_ARCH_DECL(uint64_t, cmd_tls_buffer, (struct mali_cmd_buffer *cmd, uint32_t tls_size));
+/* Reset or destroy of a command buffer that owns TLS buffers (the caller
+ * tests cmd->tls_bufs and clears cmd->tls): they go back to the device's
+ * pool. */
+MALI_PER_ARCH_DECL(void, cmd_tls_release, (struct mali_cmd_buffer *cmd));
+/* A ONE_TIME_SUBMIT command buffer that owns TLS buffers (the caller
+ * tests cmd->tls_bufs) was submitted: its TLS buffers go to
+ * the device's retired list until the queue reaches req (n words: the
+ * submit's mali_sync req), when they become free again. */
+MALI_PER_ARCH_DECL(void, cmd_tls_retire,
+                   (struct mali_cmd_buffer *cmd, const uint64_t *req, unsigned n));
 
 /*
  * Transaction elimination (CRC).

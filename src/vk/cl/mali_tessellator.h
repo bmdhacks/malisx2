@@ -1119,6 +1119,9 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch, uint 
             DefineTriangle(&ctx, 0, 1, 2,
                            /*indexStorageBaseOffset*/ 0);
          } else {
+            /* Only invocation 0 is here: it writes all three. */
+            ctx.tid = 0;
+            ctx.nthreads = 1;
             poly_draw_points(&ctx, p, patch, 3);
          }
 
@@ -1478,6 +1481,9 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch, uint
             DefineTriangle(&ctx, 0, 1, 3, /*indexStorageOffset*/ 0);
             DefineTriangle(&ctx, 1, 2, 3, /*indexStorageOffset*/ 3);
          } else {
+            /* Only invocation 0 is here: it writes all four. */
+            ctx.tid = 0;
+            ctx.nthreads = 1;
             poly_draw_points(&ctx, p, patch, 4);
             if (mode == POLY_TESS_MODE_COUNT)
                return 0;

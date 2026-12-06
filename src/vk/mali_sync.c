@@ -53,6 +53,7 @@
 
 #include "util/log.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "util/u_call_once.h"
 
 #include "vk_enum_to_str.h"
@@ -328,7 +329,10 @@ sync_wait_many(struct vk_device *vkdev, uint32_t count,
          ppoll(fds, nfds, &ts, NULL);
          pthread_mutex_lock(&dev->lock);
       } else {
+         const int64_t slept_from = os_time_get_nano();
          MALI_PER_ARCH(queue_sleep)(dev, until);
+         if (gpu_pending)
+            p_atomic_add(&dev->gpu_wait_ns, (uint64_t)(os_time_get_nano() - slept_from));
       }
       dev->stats.wakeups++;
    }

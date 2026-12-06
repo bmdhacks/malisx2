@@ -479,6 +479,13 @@ struct mali_device {
       uint64_t submits;
    } stats;
 
+   /* Time host threads spent waiting for GPU work (atomic, ns): sleeping
+    * waits on GPU work (mali_sync.c) and, on Android, the window holding
+    * the application back after a present while the GPU is behind
+    * (mali_wsi.c). The job manager's draw-job overlap reads it (mali_jm.h,
+    * struct mali_jm_overlap). Waits on sync files alone do not count. */
+   uint64_t gpu_wait_ns;
+
    /* How many of each diagnostic the log has been offered
     * (mali_diag_should_log), atomics. */
    struct {

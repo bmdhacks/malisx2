@@ -112,6 +112,7 @@
 
 #include "util/log.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
@@ -1228,6 +1229,9 @@ submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
    if (result == VK_SUCCESS) {
       if (built) {
          mali_jm_heap_note_submit(jd, q->submit_tiled, q->submit_heap_waits);
+         if (mali_jm_overlap_step(&q->overlap, os_time_get_nano(),
+                                  p_atomic_read(&dev->gpu_wait_ns)))
+            p_atomic_set(&q->overlap.level, q->overlap.level);
          q->seq++;
          q->tracker = tracker;
          /* Everything already finished and was read meanwhile. */

@@ -371,7 +371,7 @@ emit_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c)
       t->w[TW_HDR_DEPS] = (uint32_t)mali_jm_chain_dep2(c) << 16;
       copy_job(job.cpu, t->w);
       mali_jm_chain_link(c, job);
-      mali_jm_chain_tiler(c, index);
+      mali_jm_chain_tiler(c, index, cmd->jm.overlap_n);
       if (unlikely(cmd->jm.resubmit))
          mali_jm_cmd_note_reset(cmd, job.cpu, NULL, 16);
    } else {
@@ -634,7 +634,7 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
    w[TW_HDR_DEPS] = patch | (uint32_t)mali_jm_chain_dep2(c) << 16;
    copy_job(job.cpu, w);
    mali_jm_chain_link(c, job);
-   mali_jm_chain_tiler(c, index);
+   mali_jm_chain_tiler(c, index, cmd->jm.overlap_n);
    if (unlikely(cmd->jm.resubmit)) {
       mali_jm_cmd_note_reset(cmd, job.cpu, NULL, 16);
       mali_jm_cmd_note_reset(cmd, (uint8_t *)job.cpu + TW_VARRAY * 4, &w[TW_VARRAY], 12);

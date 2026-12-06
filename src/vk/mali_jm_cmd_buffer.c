@@ -74,6 +74,7 @@
 #include <string.h>
 
 #include "util/log.h"
+#include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_command_pool.h"
 #include "vk_log.h"
@@ -423,7 +424,7 @@ link_job_side(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, struct mali_
    }
    mali_jm_chain_link(c, job);
    if (tiler_side)
-      mali_jm_chain_tiler(c, index);
+      mali_jm_chain_tiler(c, index, cmd->jm.overlap_n);
    mali_jm_cmd_note_reset(cmd, job.cpu, NULL, 16);
 }
 
@@ -1332,6 +1333,12 @@ MALI_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
     * buffer pending twice at once (SIMULTANEOUS_USE) runs its submissions
     * one after the other: one chain cannot run twice at the same time. */
    cmd->jm.resubmit = !(info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+   /* The draw-job overlap level, once per command buffer (mali_jm.h). */
+   cmd->jm.overlap_n = 1;
+   if (cmd->dev->jm && cmd->dev->jm->queue)
+      cmd->jm.overlap_n =
+         mali_jm_overlap_n[MIN2(p_atomic_read(&cmd->dev->jm->queue->overlap.level),
+                                MALI_JM_OVERLAP_LEVELS - 1)];
 #if PAN_ARCH < 9
    cmd->jm.xvtc_buf = false;
    cmd->jm.xfer_fresh = false;

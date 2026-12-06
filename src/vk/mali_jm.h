@@ -97,9 +97,8 @@ struct mali_jm_chain {
    uint32_t *prev_next;     /* CPU pointer to the last header's Next (written only) */
    uint16_t index;          /* last job index (Mesa's scheme: unique, increasing) */
    /* The tiler-side jobs so far (mali_jm_chain_dep2): the index of the
-    * last one, and the Dependency 2 of the next one, 0 while the run of
-    * draws goes on. A draw sets both with one 32-bit store (tiler_deps =
-    * its index). */
+    * last one, and the Dependency 2 of the next one, 0 while the jobs of
+    * the run overlap. A draw sets both with one 32-bit store. */
    union {
       struct {
          uint16_t tiler_last;
@@ -107,6 +106,9 @@ struct mali_jm_chain {
       };
       uint32_t tiler_deps;
    };
+   /* Jobs of the run since the last one that the next depends on
+    * (mali_jm_chain_tiler, at an overlap level above 0). */
+   uint8_t tiler_run;
    uint32_t jobs;
    uint8_t pending;         /* MALI_JM_PENDING_* */
    /* The chain writes system timestamps: its atom asks for PERMON, without
@@ -373,6 +375,10 @@ struct mali_jm_cmd {
     * run after the first. */
    bool resubmit;
    bool submitted;
+   /* Jobs of the run per Dependency 2 kept (struct mali_jm_overlap),
+    * taken from the queue's overlap level when recording begins; 1: every
+    * draw's job depends on the one before. */
+   uint8_t overlap_n;
    uint64_t last_seq;            /* the submission that ran it last */
    struct util_dynarray resets;  /* struct mali_jm_reset */
    struct util_dynarray reset_data;
@@ -670,11 +676,16 @@ struct nir_shader *MALI_PER_ARCH(build_index_minmax_nir)(struct mali_device *dev
  * one chain in chain order when they are of one type, as the blob relies
  * on: it gives a tiler-side job Dependency 2 on the one before only when
  * the type changes (or after a flush), and the draws of a pass run with no
- * dependency between them. A dependency on the previous draw would make
- * each draw's vertex shading wait until the previous draw had finished:
- * the job manager starts a chain's jobs in order and holds every job
- * behind one whose dependencies are not met, so draws would run one at a
- * time.
+ * dependency between them. A dependency on the previous draw makes each
+ * draw's vertex shading wait until the previous draw has finished: the job
+ * manager starts a chain's jobs in order and holds every job behind one
+ * whose dependencies are not met, so draws run one at a time.
+ *
+ * Here that dependency is what paces the GPU (struct mali_jm_overlap): at
+ * overlap level 0 every job of the run depends on the one before, as in
+ * Mesa's pan_jc; above it, one job in overlap_n does and the others
+ * overlap. Ordering does not rest on it: the tiler keeps the order of a
+ * run whichever jobs carry it.
  *
  * The run is the jobs of draws: Malloc Vertex jobs on v9, Tiler jobs on
  * v7 (whose Vertex jobs, the vertex shading, depend on nothing already;
@@ -691,8 +702,6 @@ struct nir_shader *MALI_PER_ARCH(build_index_minmax_nir)(struct mali_device *dev
  * (the blob gives each pass a chain of its own): each pass tiles into its
  * own tiler contexts, in chain order. The blob also runs jobs on different
  * tiler contexts in one run: a multiview draw's job per view.
- *
- * Mesa's pan_jc chains every tiler-side job on the previous one.
  */
 #if !UTIL_ARCH_LITTLE_ENDIAN
 #error "mali_jm_chain::tiler_deps has tiler_last in its low half"
@@ -706,11 +715,19 @@ mali_jm_chain_dep2(const struct mali_jm_chain *c)
 }
 
 /* After a tiler-side job of index `index` went in (index < UINT16_MAX):
- * the last one, and the next job of the run does not depend on it. */
+ * the last one, and whether the next job of the run depends on it: always
+ * when `every` (mali_jm_cmd::overlap_n) is 1, else once in `every` jobs. */
 static inline void
-mali_jm_chain_tiler(struct mali_jm_chain *c, uint32_t index)
+mali_jm_chain_tiler(struct mali_jm_chain *c, uint32_t index, uint32_t every)
 {
-   c->tiler_deps = index;
+   if (likely(every == 1)) {
+      c->tiler_deps = index | index << 16;
+   } else if (++c->tiler_run >= every) {
+      c->tiler_run = 0;
+      c->tiler_deps = index | index << 16;
+   } else {
+      c->tiler_deps = index;
+   }
 }
 
 /* The next tiler-side job depends on the last one: around a job of
@@ -1249,6 +1266,92 @@ struct mali_jm_device {
    } stats;
 };
 
+/*
+ * Draw-job overlap. Without Dependency 2 between draw jobs (mali_jm_chain_dep2)
+ * the Mali-G57 does a draw-heavy pass's vertex and tiling work in half the
+ * time or less. But the GPU's memory traffic then comes in that much less
+ * time, and the CPU threads of a frame the CPU is the limit of run slower:
+ * their cache misses wait longer. So draw jobs overlap only while the GPU
+ * is what the application waits for.
+ *
+ * The level says how many jobs of a run share one kept dependency: 1, 2 or
+ * 8 (mali_jm_overlap_n). Every MALI_JM_OVERLAP_WINDOW_NS of wall time
+ * (taken at submits) the share of the window that host threads spent
+ * waiting for GPU work (mali_device::gpu_wait_ns) decides: over
+ * MALI_JM_OVERLAP_UP, one level up; under MALI_JM_OVERLAP_QUIET, a quiet
+ * window. After `backoff` quiet windows the level is tried one step lower;
+ * the trial is kept after MALI_JM_OVERLAP_TRIAL_OK quiet windows and
+ * reverted on the first window that waits, and each reverted trial doubles
+ * `backoff`. Stepping down only by trial keeps a level that removed the
+ * waits from undoing itself.
+ */
+#define MALI_JM_OVERLAP_LEVELS 3
+#define MALI_JM_OVERLAP_WINDOW_NS 100000000ll
+#define MALI_JM_OVERLAP_UP 0.05
+#define MALI_JM_OVERLAP_QUIET 0.01
+#define MALI_JM_OVERLAP_BACKOFF_MIN 10u
+#define MALI_JM_OVERLAP_BACKOFF_MAX 64u
+#define MALI_JM_OVERLAP_TRIAL_OK 3u
+
+static const uint8_t mali_jm_overlap_n[MALI_JM_OVERLAP_LEVELS] = {1, 2, 8};
+
+struct mali_jm_overlap {
+   uint32_t level;          /* read by recording threads (atomic) */
+   int64_t window_start;    /* 0: not started */
+   uint64_t window_wait;    /* mali_device::gpu_wait_ns at the window's start */
+   uint32_t quiet;
+   uint32_t backoff;
+   uint32_t trial_from;
+   bool trial;
+};
+
+/* One step of the controller at time now with the device's wait total
+ * wait_ns; returns true when the level changed. Under mali_device::lock. */
+static inline bool
+mali_jm_overlap_step(struct mali_jm_overlap *o, int64_t now, uint64_t wait_ns)
+{
+   if (!o->window_start) {
+      o->window_start = now;
+      o->window_wait = wait_ns;
+      o->backoff = MALI_JM_OVERLAP_BACKOFF_MIN;
+      return false;
+   }
+   const int64_t len = now - o->window_start;
+   if (len < MALI_JM_OVERLAP_WINDOW_NS)
+      return false;
+   const double waited = (double)(wait_ns - o->window_wait) / (double)len;
+   o->window_start = now;
+   o->window_wait = wait_ns;
+
+   const uint32_t from = o->level;
+   if (waited > MALI_JM_OVERLAP_UP) {
+      o->quiet = 0;
+      if (o->trial) {
+         o->level = o->trial_from;
+         o->trial = false;
+         o->backoff = MIN2(o->backoff * 2, MALI_JM_OVERLAP_BACKOFF_MAX);
+      } else if (o->level + 1 < MALI_JM_OVERLAP_LEVELS) {
+         o->level++;
+      }
+   } else if (waited < MALI_JM_OVERLAP_QUIET) {
+      o->quiet++;
+      if (o->trial) {
+         if (o->quiet >= MALI_JM_OVERLAP_TRIAL_OK) {
+            o->trial = false;
+            o->quiet = 0;
+         }
+      } else if (o->level && o->quiet >= o->backoff) {
+         o->trial_from = o->level;
+         o->level--;
+         o->trial = true;
+         o->quiet = 0;
+      }
+   } else {
+      o->quiet = 0;
+   }
+   return o->level != from;
+}
+
 struct mali_jm_queue {
    struct mali_device *dev;
    /* The newest atom in each slot's order. */
@@ -1263,6 +1366,13 @@ struct mali_jm_queue {
    uint64_t seq;
    mali_jm_ref tracker;
    uint64_t completed_seq;
+   /* Draw-job overlap (struct mali_jm_overlap), stepped at each submit. */
+   struct mali_jm_overlap overlap;
+   /* When the last vkQueueSignalReleaseImageANDROID returned (0: none
+    * since the last acquire): the window holds the application back
+    * between it and the next acquire while the GPU is behind
+    * (mali_wsi.c). */
+   int64_t present_ns;
    /* The newest fragment atom of a batch with fragment-side transfer
     * work (MALI_JM_AFTER_EARLIER_XFER). */
    mali_jm_ref last_frag_xfer;

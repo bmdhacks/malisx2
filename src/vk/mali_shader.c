@@ -52,9 +52,6 @@
 #include "pan_format.h"
 #endif
 #include "mali_vk.h"
-#if PAN_ARCH < 9
-#include "mali_image.h"
-#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +69,6 @@
 #include "util/u_dynarray.h"
 
 #include "vk_graphics_state.h"
-#include "vk_format.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
 #include "vk_pipeline.h"
@@ -2193,175 +2189,6 @@ lower_clip_distance_fs(nir_shader *nir, const struct pan_varying_layout *vs_layo
 }
 
 /* ---------------------------------------------------------------------- */
-/* Depth bounds                                                            */
-
-/*
- * No Mali arch has a depth bounds test. The fragment shader does it: it
- * reads the depth stored at its sample from the tile buffer, with the tile
- * load that subpassLoad() of a depth input attachment uses
- * (mali_nir_lower_input_attachments.c), and kills the samples whose stored
- * depth is outside [min, max]. The bounds are a system value,
- * draw.depth_bounds, that the draw takes from the command buffer's state
- * (mali_cmd_state.h mali_gfx_update_dirty): -inf and +inf when the test is
- * off or the pass has no depth attachment, and the shader then skips the
- * read. One shader serves a static and a dynamic enable, and new bounds
- * need no new shader.
- *
- * The test comes after the fragment shader, so the kill goes at its end: a
- * fragment that fails still has its side effects. With early fragment
- * tests it is an early test. When nothing but speed depends on that flag
- * (early_tests_observable) the flag is dropped, and the test is exact.
- * When the flag stays, the test goes before anything else, and the
- * hardware has already updated depth and stencil for the fragment: a draw
- * that writes depth reads its own depth, as clip distances under the same
- * flag discard after the update.
- *
- * With one sample the shader demotes. With more, or a sample count left
- * dynamic, it tests each covered sample and ANDs the passing ones into its
- * gl_SampleMask (the application's own write included), which
- * pan_nir_lower_fs_outputs ANDs with the coverage. A shader that runs per
- * sample has only its own sample in gl_SampleMaskIn.
- *
- * While the test is on, the draw makes the depth/stencil update late
- * (mali_pipeline_state.c), so the read sees the depth before this
- * fragment's write and after every earlier fragment's.
- */
-
-bool
-MALI_PER_ARCH(shader_fs_depth_bounds)(const struct vk_graphics_pipeline_state *state)
-{
-   if (!state || !state->rp || !vk_format_has_depth(state->rp->depth_attachment_format))
-      return false;
-   if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE))
-      return true;
-   return state->ds && state->ds->depth.bounds_test.enable;
-}
-
-/* The pipeline rasterizes one sample per pixel (static, not dynamic). */
-static bool
-one_sample(const struct vk_graphics_pipeline_state *state)
-{
-   if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES))
-      return false;
-   return !state->ms || state->ms->rasterization_samples <= VK_SAMPLE_COUNT_1_BIT;
-}
-
-/* The depth stored at `sample`. The conversion is zero on v9 and later; v7
- * needs the depth format's (a zero one faults with INVALID_INSTR_ENC), and
- * the pipeline knows its depth format: plane 0 of the attachment format, as
- * the pass's depth target has it (mali_format_planes). */
-static nir_def *
-load_stored_depth(nir_builder *b, const struct vk_graphics_pipeline_state *state,
-                  nir_def *sample)
-{
-   uint32_t conversion = 0;
-#if PAN_ARCH < 9
-   enum pipe_format planes[MALI_IMAGE_MAX_PLANES];
-   if (mali_format_planes(state->rp->depth_attachment_format, planes)) {
-      struct mali_internal_conversion_packed conv;
-      pan_pack(&conv, INTERNAL_CONVERSION, cfg) {
-         cfg.register_format = MALI_REGISTER_FILE_FORMAT_F32;
-         cfg.memory_format = GENX(pan_dithered_format_from_pipe_format)(planes[0], false);
-      }
-      conversion = conv.opaque[0];
-   }
-#else
-   (void)state;
-#endif
-   nir_io_semantics iosem = {0};
-   iosem.location = FRAG_RESULT_DEPTH;
-   iosem.fb_fetch_output = true;
-   return nir_load_tile_pan(b, 1, 32, pan_nir_tile_location_sample(b, FRAG_RESULT_DEPTH, sample),
-                            pan_nir_tile_default_coverage(b), nir_imm_int(b, conversion),
-                            .dest_type = nir_type_float32, .io_semantics = iosem);
-}
-
-/* The application's gl_SampleMask stores, into `var` instead. */
-static void
-sample_mask_stores_to_var(nir_function_impl *impl, nir_variable *var)
-{
-   nir_builder b = nir_builder_create(impl);
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr_safe(instr, block) {
-         if (instr->type != nir_instr_type_intrinsic)
-            continue;
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic != nir_intrinsic_store_output ||
-             nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_SAMPLE_MASK)
-            continue;
-         b.cursor = nir_before_instr(instr);
-         nir_store_var(&b, var, nir_channel(&b, intr->src[0].ssa, 0), 1);
-         nir_instr_remove(instr);
-      }
-   }
-}
-
-/* Run on a fragment shader whose outputs are store_output intrinsics,
- * before pan_nir_lower_fs_outputs. */
-static void
-lower_depth_bounds(nir_shader *nir, const struct vk_graphics_pipeline_state *state)
-{
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   const bool single = one_sample(state);
-
-   bool early = nir->info.fs.early_fragment_tests;
-   if (early && !early_tests_observable(nir)) {
-      nir->info.fs.early_fragment_tests = false;
-      early = false;
-   }
-
-   nir_variable *app_mask = NULL;
-   if (!single) {
-      app_mask = nir_local_variable_create(impl, glsl_uint_type(), "app_sample_mask");
-      sample_mask_stores_to_var(impl, app_mask);
-      nir_builder b = nir_builder_at(nir_before_impl(impl));
-      nir_store_var(&b, app_mask, nir_imm_int(&b, ~0), 1);
-   }
-
-   nir_builder b = nir_builder_at(early ? nir_before_impl(impl) : nir_after_impl(impl));
-   nir_def *bounds = load_sysval(&b, graphics, 32, draw.depth_bounds);
-   nir_def *lo = nir_channel(&b, bounds, 0);
-   nir_def *hi = nir_channel(&b, bounds, 1);
-
-   nir_def *pass = NULL;
-   nir_push_if(&b, nir_fneu_imm(&b, lo, -INFINITY));
-   if (single) {
-      nir_def *z = load_stored_depth(&b, state, nir_imm_int(&b, 0));
-      nir_demote_if(&b, nir_ior(&b, nir_flt(&b, z, lo), nir_flt(&b, hi, z)));
-   } else {
-      nir_def *in = nir_load_sample_mask_in(&b);
-      pass = nir_imm_int(&b, 0);
-      for (unsigned s = 0; s < 4; s++) {
-         nir_push_if(&b, nir_test_mask(&b, in, BITFIELD_BIT(s)));
-         nir_def *z = load_stored_depth(&b, state, nir_imm_int(&b, s));
-         nir_def *inside = nir_iand(&b, nir_fge(&b, z, lo), nir_fge(&b, hi, z));
-         nir_def *bit = nir_bcsel(&b, inside, nir_imm_int(&b, BITFIELD_BIT(s)), nir_imm_int(&b, 0));
-         nir_pop_if(&b, NULL);
-         pass = nir_ior(&b, pass, nir_if_phi(&b, bit, nir_imm_int(&b, 0)));
-      }
-   }
-   nir_pop_if(&b, NULL);
-
-   if (!single) {
-      nir_def *mask = nir_if_phi(&b, pass, nir_imm_int(&b, ~0));
-      if (early)
-         nir_demote_if(&b, nir_ieq_imm(&b, mask, 0));
-      b.cursor = nir_after_impl(impl);
-      nir_io_semantics iosem = {0};
-      iosem.location = FRAG_RESULT_SAMPLE_MASK;
-      iosem.num_slots = 1;
-      nir_store_output(&b, nir_iand(&b, nir_load_var(&b, app_mask), mask), nir_imm_int(&b, 0),
-                       .base = nir->num_outputs, .src_type = nir_type_uint32,
-                       .io_semantics = iosem);
-      nir->num_outputs++;
-      nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
-   }
-
-   nir_progress(true, impl, nir_metadata_none);
-   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-}
-
-/* ---------------------------------------------------------------------- */
 /* Viewport index                                                          */
 
 #if PAN_ARCH >= 10
@@ -3112,10 +2939,6 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
                                      nir_metadata_control_flow, NULL)) {
          nir->info.fs.color_is_dual_source = false;
          NIR_PASS(_, nir, nir_opt_dce);
-      }
-      if (!info->meta && MALI_PER_ARCH(shader_fs_depth_bounds)(state)) {
-         lower_depth_bounds(nir, state);
-         s->fs.depth_bounds = true;
       }
       /* "if (c) discard;" (ARMSX2's alpha and destination-alpha tests)
        * as demote_if(c): kraid emits one conditional DISCARD instead of a
@@ -4420,7 +4243,6 @@ shader_serialize(struct vk_pipeline_cache_object *object, struct blob *blob)
    else if (s->stage == MESA_SHADER_FRAGMENT) {
       blob_write_uint32(blob, s->fs.input_attachment_read);
       blob_write_uint32(blob, s->fs.no_atest);
-      blob_write_uint32(blob, s->fs.depth_bounds);
    }
    blob_write_uint32(blob, s->bin_size);
    blob_write_bytes(blob, s->bin, s->bin_size);
@@ -4497,7 +4319,6 @@ shader_deserialize(struct vk_pipeline_cache *cache, const void *key_data,
    else if (stage == MESA_SHADER_FRAGMENT) {
       s->fs.input_attachment_read = blob_read_uint32(blob);
       s->fs.no_atest = blob_read_uint32(blob);
-      s->fs.depth_bounds = blob_read_uint32(blob);
    }
    s->bin_size = blob_read_uint32(blob);
    const void *bin = blob_read_bytes(blob, s->bin_size);

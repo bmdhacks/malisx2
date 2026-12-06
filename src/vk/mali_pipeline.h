@@ -192,8 +192,6 @@ struct mali_gfx_bind {
     * (mali_fb_provoking). Always 0 on v7, where each draw has its own bit. */
    uint8_t pv_need;
    uint8_t slow;                  /* MALI_GFX_SLOW_*: dynamic, ANY, the flat mode */
-   bool depth_bounds;             /* the fragment shader has the depth bounds
-                                   * test; dynamic is set too */
    /* Copies of the static line width and input attachment map, when
     * static_mask has them. */
    float line_width;

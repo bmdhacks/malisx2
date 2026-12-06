@@ -1477,9 +1477,7 @@ get_features(struct vk_features *f, uint32_t arch)
        * not culled in either. Command-stream frontend, direct draws (an
        * indirect one is drawn filled). */
       .fillModeNonSolid = csf_ext_for_arch(arch),
-      /* In the fragment shader: it reads the stored depth from the tile
-       * buffer (mali_shader.c, "Depth bounds"). Every arch. */
-      .depthBounds = true,
+      .depthBounds = false,
       .wideLines = wide_lines_for_arch(arch),
       .largePoints = true,
       .alphaToOne = false,

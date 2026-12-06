@@ -481,9 +481,6 @@ struct mali_shader {
          /* Compiled without ATEST (mali_shader.c, "ATEST"): the draw
           * must force early depth/stencil and pixel kill. */
          uint32_t no_atest;
-         /* It does the depth bounds test (mali_shader.c, "Depth
-          * bounds"): it reads the stored depth when the test is on. */
-         uint32_t depth_bounds;
       } fs;
    };
 
@@ -637,12 +634,6 @@ struct mali_shader_compile_info {
 MALI_PER_ARCH_DECL(bool, shader_fs_keeps_dual_source,
                    (const struct mali_device *dev,
                     const struct vk_graphics_pipeline_state *state));
-
-/* The fragment shader does the depth bounds test: the pipeline has a depth
- * attachment and enables the test, statically or dynamically
- * (mali_shader.c, "Depth bounds"). Part of the shader's cache key. */
-MALI_PER_ARCH_DECL(bool, shader_fs_depth_bounds,
-                   (const struct vk_graphics_pipeline_state *state));
 
 /* The generic lowering that depends only on the shader and the GPU
  * (panvk_preprocess_nir); run on the NIR from vtn before

@@ -709,6 +709,24 @@ static_assert(sizeof(struct mali_poly_indirect) == 344, "struct mali_poly_indire
  * as the tessellator's own kernels do.
  */
 
+/* mali_gfx_shader_vs_srt with the driver set's address, for the setup
+ * kernel. Its own copy: a call with a non-NULL drv in this file costs the
+ * plain draws' table build its specialised copy (constant propagation of
+ * drv = NULL). */
+static uint64_t
+poly_vs_srt(struct mali_cmd_buffer *cmd, const struct mali_shader *vs, uint64_t *drv)
+{
+   const struct vk_vertex_input_state *vi = cmd->gfx.draw.vi;
+   uint32_t vb_offset, vb_count;
+   const uint32_t count = mali_gfx_vs_drv_count(vs, vi, &vb_offset, &vb_count);
+   struct mali_ptr p = mali_cmd_alloc(cmd, count * MALI_DESCRIPTOR_SIZE, MALI_DESCRIPTOR_SIZE);
+   if (!p.cpu)
+      return 0;
+   mali_gfx_pack_vs_drv(cmd, vs, vi, p.cpu, vb_offset, vb_count);
+   *drv = p.gpu;
+   return mali_gfx_res_table(cmd, vs, &cmd->gfx.desc, p.gpu, count);
+}
+
 /* The setup kernel's block for the draw at `draw`, with what the CPU knows:
  * the command, the count, the heap, the index buffer, the first-vertex word
  * of the two compute shaders' FAU blocks (fau 0 for none) and the
@@ -826,7 +844,7 @@ draw_gs_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uint6
       mali_gfx_fill_sysvals(cmd, &sv);
       vs_fau = MALI_PER_ARCH(cmd_gfx_fau)(cmd, g->sw_vs, &sv, cmd->push_constants,
                                           sizeof(cmd->push_constants));
-      vs_srt = mali_gfx_shader_vs_srt(cmd, g->sw_vs, &drv);
+      vs_srt = poly_vs_srt(cmd, g->sw_vs, &drv);
       gs_fau = MALI_PER_ARCH(cmd_gfx_fau)(cmd, g->main, &sv, cmd->push_constants,
                                           sizeof(cmd->push_constants));
       gs_srt = mali_gfx_shader_vs_srt(cmd, g->main, NULL);
@@ -959,11 +977,14 @@ draw_tess_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uin
    if (t->sw_vs) {
       vs_fau = MALI_PER_ARCH(cmd_gfx_fau)(cmd, t->sw_vs, &sv, cmd->push_constants,
                                           sizeof(cmd->push_constants));
-      vs_srt = mali_gfx_shader_vs_srt(cmd, t->sw_vs, &drv);
+      vs_srt = poly_vs_srt(cmd, t->sw_vs, &drv);
    }
    const uint64_t tcs_fau = MALI_PER_ARCH(cmd_gfx_fau)(cmd, t->tcs, &sv, cmd->push_constants,
                                                         sizeof(cmd->push_constants));
-   const uint64_t tcs_srt = mali_gfx_shader_vs_srt(cmd, t->tcs, t->sw_vs ? NULL : &drv);
+   uint64_t tcs_drv = 0;
+   const uint64_t tcs_srt = poly_vs_srt(cmd, t->tcs, &tcs_drv);
+   if (!t->sw_vs)
+      drv = tcs_drv;
    if ((t->sw_vs && !vs_srt) || !tcs_srt || (t->sw_vs && t->sw_vs->fau.total_count && !vs_fau) ||
        (t->tcs->fau.total_count && !tcs_fau)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);

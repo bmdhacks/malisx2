@@ -251,10 +251,16 @@ upload(struct mali_cmd_buffer *cmd, const void *data, size_t size)
  * vertex shader and the geometry shader run as compute jobs on this
  * stream, then the draw of the geometry shader's primitives. Direct draws.
  */
+static void draw_tess_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di);
+
 static void
 draw_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 {
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   if (d->pipeline->tess) {
+      draw_tess_gs(cmd, di);
+      return;
+   }
    const struct mali_gs_shaders *g = d->pipeline->gs;
    const struct poly_gs_info *info = &g->info;
    const enum mesa_prim prim = draw_topology(cmd);
@@ -792,14 +798,28 @@ poly_indirect_setup(struct mali_cmd_buffer *cmd, unsigned kernel, uint64_t gpu)
    return true;
 }
 
+/* The primitives the tessellator emits for the evaluation shader t. */
+static enum mesa_prim
+tess_out_prim(const struct mali_tess_shaders *t)
+{
+   return t->points                            ? MESA_PRIM_POINTS
+          : t->mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES
+                                               : MESA_PRIM_TRIANGLES;
+}
+
+/* With tess_input, the geometry shader's input is the tessellator's output
+ * (tessellation with a geometry shader): `draw` is the tessellator's draw
+ * (poly_tess_params::out_draws), whose index count is the vertex count of
+ * the evaluation shader, which runs as the geometry shader's compute vertex
+ * shader and fetches its tessellator index itself. */
 static void
 draw_gs_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uint64_t count_va,
-                 uint32_t index, uint32_t max_draws)
+                 uint32_t index, uint32_t max_draws, bool tess_input)
 {
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
    const struct mali_gs_shaders *g = d->pipeline->gs;
    const struct poly_gs_info *info = &g->info;
-   const enum mesa_prim prim = draw_topology(cmd);
+   const enum mesa_prim prim = tess_input ? tess_out_prim(d->pipeline->tess) : draw_topology(cmd);
    const uint64_t heap = poly_heap(cmd);
    struct mali_ptr ap = mali_cmd_alloc(cmd, sizeof(struct mali_poly_indirect), 64);
    if (!heap || !ap.cpu) {
@@ -838,13 +858,20 @@ draw_gs_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uint6
     * 0; the kernel stores the command's. */
    d->first_vertex = 0;
    d->base_instance = 0;
-   uint64_t vs_fau = 0, vs_srt = 0, gs_fau = 0, gs_srt = 0, drv = 0;
+   uint64_t vs_fau = 0, vs_srt = 0, gs_fau = 0, gs_srt = 0, drv = 0, vs_fau_sv = 0;
    if (!g->fused_slots) {
       struct mali_graphics_sysvals sv;
       mali_gfx_fill_sysvals(cmd, &sv);
       vs_fau = MALI_PER_ARCH(cmd_gfx_fau)(cmd, g->sw_vs, &sv, cmd->push_constants,
                                           sizeof(cmd->push_constants));
+      vs_fau_sv = vs_fau;
       vs_srt = poly_vs_srt(cmd, g->sw_vs, &drv);
+      if (tess_input) {
+         /* The evaluation shader reads no attributes; its first vertex is
+          * the tessellator's, 0. */
+         drv = 0;
+         vs_fau_sv = 0;
+      }
       gs_fau = MALI_PER_ARCH(cmd_gfx_fau)(cmd, g->main, &sv, cmd->push_constants,
                                           sizeof(cmd->push_constants));
       gs_srt = mali_gfx_shader_vs_srt(cmd, g->main, NULL);
@@ -857,7 +884,7 @@ draw_gs_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uint6
 
    struct mali_poly_indirect a;
    const struct mali_shader *const sh[2] = {g->sw_vs, g->main};
-   const uint64_t fau[2] = {vs_fau, gs_fau};
+   const uint64_t fau[2] = {vs_fau_sv, tess_input ? 0 : gs_fau};
    /* The fused shader runs the vertex shader itself (no output buffer). */
    poly_indirect_fill(cmd, &a, indexed, draw, count_va, index, max_draws, heap,
                       g->fused_slots ? 0 : g->vs_outputs, sh, fau, drv);
@@ -904,9 +931,12 @@ draw_gs_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uint6
    d->dirty |= MALI_GFX_DIRTY_INDEX;
 }
 
+/* With then_gs (tessellation with a geometry shader), the tessellator's
+ * output goes to the geometry shader (draw_gs_indirect) instead of a draw
+ * of the evaluation shader. */
 static void
 draw_tess_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uint64_t count_va,
-                   uint32_t index, uint32_t max_draws)
+                   uint32_t index, uint32_t max_draws, bool then_gs)
 {
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
    const struct mali_graphics_pipeline *p = d->pipeline;
@@ -1023,6 +1053,11 @@ draw_tess_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uin
       cmd, write, &push, sizeof(push),
       ap.gpu + offsetof(struct mali_poly_indirect, grid[MALI_POLY_GRID_WRITE]));
 
+   if (then_gs) {
+      draw_gs_indirect(cmd, false, out_draws, 0, 0, 1, true);
+      return;
+   }
+
    /* The draw of the tessellator's indices, into the heap. */
    const __typeof__(d->ib) saved_ib = d->ib;
    d->ib.addr = heap + POLY_HEAP_HEADER;
@@ -1034,16 +1069,39 @@ draw_tess_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t draw, uin
    d->dirty |= MALI_GFX_DIRTY_INDEX;
 }
 
+/* A direct draw with tessellation and a geometry shader: the indirect form
+ * of its command, which it writes here. */
+static void
+draw_tess_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
+{
+   struct mali_ptr c = mali_cmd_alloc(cmd, sizeof(VkDrawIndexedIndirectCommand), 4);
+   if (!c.cpu)
+      return;
+   uint32_t *w = c.cpu;
+   w[0] = di->count;
+   w[1] = di->instance_count;
+   if (di->indexed) {
+      w[2] = di->first_index;
+      w[3] = (uint32_t)di->vertex_offset;
+      w[4] = di->first_instance;
+   } else {
+      w[2] = (uint32_t)di->vertex_offset;
+      w[3] = di->first_instance;
+   }
+   draw_tess_indirect(cmd, di->indexed, c.gpu, 0, 0, 1, true);
+}
+
 void
 MALI_PER_ARCH(cmd_draw_poly_indirect)(struct mali_cmd_buffer *cmd, bool indexed, uint64_t params,
                                       uint32_t stride, uint64_t count_va, uint32_t max_draws)
 {
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
    for (uint32_t i = 0; i < max_draws && !vk_command_buffer_has_error(&cmd->vk); i++) {
-      if (d->pipeline->gs)
-         draw_gs_indirect(cmd, indexed, params + (uint64_t)i * stride, count_va, i, max_draws);
+      const uint64_t draw = params + (uint64_t)i * stride;
+      if (d->pipeline->gs && !d->pipeline->tess)
+         draw_gs_indirect(cmd, indexed, draw, count_va, i, max_draws, false);
       else
-         draw_tess_indirect(cmd, indexed, params + (uint64_t)i * stride, count_va, i, max_draws);
+         draw_tess_indirect(cmd, indexed, draw, count_va, i, max_draws, d->pipeline->gs != NULL);
    }
 }
 #endif /* MALI_WITH_POLY */

@@ -3808,40 +3808,22 @@ fused_gs_rast(struct mali_device *dev, const nir_shader *gs_in, const nir_shader
    return r;
 }
 
-VkResult
-MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
-                                 const struct mali_shader_compile_info *vs_info,
-                                 const struct mali_shader_compile_info *gs_info,
-                                 const blake3_hash key, struct mali_gs_shaders *out)
+/* The geometry shader's part of shader_compile_gs, after its input stage
+ * (the vertex shader, or the evaluation shader after tessellation) was
+ * lowered to the compute shader vs, which stores its outputs to memory;
+ * vs_inputs: that stage before, for the fused form (NULL: none). The
+ * compute shader is variant vs_index of key. Consumes vs, vs_inputs and
+ * gs_info->nir. */
+static VkResult
+compile_gs(struct mali_device *dev, nir_shader *vs, struct mali_shader_desc_info vs_desc,
+           nir_shader *vs_inputs, const struct mali_shader_compile_info *vs_info,
+           unsigned vs_index, const struct mali_shader_compile_info *gs_info,
+           const blake3_hash key, struct mali_gs_shaders *out)
 {
-   nir_shader *vs = vs_info->nir, *gs = gs_info->nir;
+   nir_shader *gs = gs_info->nir;
    nir_shader *count = NULL, *rast = NULL, *pre_gs = NULL;
    VkResult result;
-   memset(out, 0, sizeof(*out));
-
-   /* The vertex shader, as a vertex shader would be lowered, then to
-    * compute: its outputs stored to memory, its ids from the grid. */
-   struct mali_shader_desc_info vs_desc = {.driver_table_prefix = MALI_MAX_VS_ATTRIBS};
-   struct mali_shader tmp = {0};
-   tmp.desc = vs_desc;
-   result = lower_nir(dev, vs, vs_info, &tmp, false);
-   if (result != VK_SUCCESS)
-      goto fail;
-   vs_desc = tmp.desc;
-   nir_foreach_shader_in_variable(var, vs)
-      var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
-   nir_assign_io_var_locations(vs, nir_var_shader_out);
-   lower_nir_io(vs, false);
-   widen_io16(vs, false, true);
-   NIR_PASS(_, vs, nir_opt_constant_folding);
-   nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
-   out->vs_outputs = vs->info.outputs_written;
-   NIR_PASS(_, vs, pan_nir_lower_vs_inputs);
-   nir_shader *vs_inputs = nir_shader_clone(NULL, vs);
-   NIR_PASS(_, vs, poly_nir_lower_vs_before_gs);
-   NIR_PASS(_, vs, nir_shader_intrinsics_pass, lower_sw_vs_ids, nir_metadata_control_flow, NULL);
-   guard_invocations(vs, vs_vertices_per_instance);
-   as_compute(dev, vs);
+   struct mali_shader tmp;
 
    /* The geometry shader, lowered as a vertex shader would be (descriptors
     * at the vertex shader's table prefix, so the rasterization shader takes
@@ -3861,7 +3843,7 @@ MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
    nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
 
    /* One draw, if the shaders allow it. */
-   nir_shader *fused = fused_gs_rast(dev, gs, vs_inputs, out);
+   nir_shader *fused = vs_inputs ? fused_gs_rast(dev, gs, vs_inputs, out) : NULL;
    ralloc_free(vs_inputs);
    if (fused) {
       ralloc_free(vs);
@@ -3888,7 +3870,7 @@ MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
    }
    rast->options = MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_VERTEX);
 
-   result = gs_variant(dev, vs_info, key, 0, MESA_SHADER_COMPUTE, vs, &vs_desc, &out->sw_vs);
+   result = gs_variant(dev, vs_info, key, vs_index, MESA_SHADER_COMPUTE, vs, &vs_desc, &out->sw_vs);
    vs = NULL;
    if (result == VK_SUCCESS)
       result = gs_variant(dev, gs_info, key, 1, MESA_SHADER_COMPUTE, gs, &gs_desc, &out->main);
@@ -3911,6 +3893,47 @@ fail:
    ralloc_free(pre_gs);
    MALI_PER_ARCH(gs_shaders_unref)(dev, out);
    return result;
+}
+
+
+VkResult
+MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
+                                 const struct mali_shader_compile_info *vs_info,
+                                 const struct mali_shader_compile_info *gs_info,
+                                 const blake3_hash key, struct mali_gs_shaders *out)
+{
+   nir_shader *vs = vs_info->nir;
+   VkResult result;
+   memset(out, 0, sizeof(*out));
+
+   /* The vertex shader, as a vertex shader would be lowered, then to
+    * compute: its outputs stored to memory, its ids from the grid. */
+   struct mali_shader_desc_info vs_desc = {.driver_table_prefix = MALI_MAX_VS_ATTRIBS};
+   struct mali_shader tmp = {0};
+   tmp.desc = vs_desc;
+   result = lower_nir(dev, vs, vs_info, &tmp, false);
+   if (result != VK_SUCCESS) {
+      ralloc_free(vs);
+      ralloc_free(gs_info->nir);
+      return result;
+   }
+   vs_desc = tmp.desc;
+   nir_foreach_shader_in_variable(var, vs)
+      var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
+   nir_assign_io_var_locations(vs, nir_var_shader_out);
+   lower_nir_io(vs, false);
+   widen_io16(vs, false, true);
+   NIR_PASS(_, vs, nir_opt_constant_folding);
+   nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
+   out->vs_outputs = vs->info.outputs_written;
+   NIR_PASS(_, vs, pan_nir_lower_vs_inputs);
+   nir_shader *vs_inputs = nir_shader_clone(NULL, vs);
+   NIR_PASS(_, vs, poly_nir_lower_vs_before_gs);
+   NIR_PASS(_, vs, nir_shader_intrinsics_pass, lower_sw_vs_ids, nir_metadata_control_flow, NULL);
+   guard_invocations(vs, vs_vertices_per_instance);
+   as_compute(dev, vs);
+
+   return compile_gs(dev, vs, vs_desc, vs_inputs, vs_info, 0, gs_info, key, out);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -4112,14 +4135,21 @@ fuse_vs_tcs(nir_shader *tcs, const nir_shader *vs_in, unsigned n_in)
    return true;
 }
 
-VkResult
-MALI_PER_ARCH(shader_compile_tess)(struct mali_device *dev,
-                                   const struct mali_shader_compile_info *vs_info,
-                                   const struct mali_shader_compile_info *tcs_info,
-                                   const struct mali_shader_compile_info *tes_info,
-                                   const blake3_hash key, struct mali_tess_shaders *out)
+/* shader_compile_tess, and with gs_info shader_compile_tess_gs: then the
+ * evaluation shader is lowered as a vertex shader before a geometry shader
+ * (libpoly's tessellation-as-compute: its vertex is the tessellator's
+ * index, its outputs go to memory), out->tes stays NULL and the geometry
+ * shader's part (compile_gs) fills gs_out, with the evaluation shader as
+ * its compute "vertex shader", variant 6. */
+static VkResult
+compile_tess(struct mali_device *dev, const struct mali_shader_compile_info *vs_info,
+             const struct mali_shader_compile_info *tcs_info,
+             const struct mali_shader_compile_info *tes_info,
+             const struct mali_shader_compile_info *gs_info, const blake3_hash key,
+             struct mali_tess_shaders *out, struct mali_gs_shaders *gs_out)
 {
    nir_shader *vs = vs_info->nir, *tcs = tcs_info->nir, *tes = tes_info->nir;
+   nir_shader *gs = gs_info ? gs_info->nir : NULL;
    nir_shader *vs_inputs = NULL;
    struct mali_shader_desc_info vs_desc, tcs_desc, tes_desc;
    VkResult result;
@@ -4172,8 +4202,24 @@ MALI_PER_ARCH(shader_compile_tess)(struct mali_device *dev,
       out->const_levels = lv.ok && (lv.written & need) == need;
       memcpy(out->levels, lv.v, sizeof(out->levels));
    }
-   NIR_PASS(_, tes, poly_nir_lower_tes, true);
-   tes->options = MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_VERTEX);
+   if (gs_info) {
+      /* Its outputs pass through memory, as a vertex shader's before a
+       * geometry shader (sw_vs_lower). */
+      widen_io16(tes, false, true);
+      tes->info.next_stage = MESA_SHADER_GEOMETRY;
+      NIR_PASS(_, tes, poly_nir_lower_tes, false);
+      nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
+      memset(gs_out, 0, sizeof(*gs_out));
+      gs_out->vs_outputs = tes->info.outputs_written;
+      NIR_PASS(_, tes, poly_nir_lower_vs_before_gs);
+      NIR_PASS(_, tes, nir_shader_intrinsics_pass, lower_sw_vs_ids, nir_metadata_control_flow,
+               NULL);
+      guard_invocations(tes, vs_vertices_per_instance);
+      as_compute(dev, tes);
+   } else {
+      NIR_PASS(_, tes, poly_nir_lower_tes, true);
+      tes->options = MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_VERTEX);
+   }
 
    result = VK_SUCCESS;
    if (vs)
@@ -4182,20 +4228,50 @@ MALI_PER_ARCH(shader_compile_tess)(struct mali_device *dev,
    if (result == VK_SUCCESS)
       result = gs_variant(dev, tcs_info, key, 4, MESA_SHADER_COMPUTE, tcs, &tcs_desc, &out->tcs);
    tcs = NULL;
-   if (result == VK_SUCCESS)
+   if (result == VK_SUCCESS && !gs_info)
       result = gs_variant(dev, tes_info, key, 5, MESA_SHADER_VERTEX, tes, &tes_desc, &out->tes);
-   tes = NULL;
+   if (!gs_info)
+      tes = NULL;
    if (result != VK_SUCCESS)
       goto fail;
+   if (gs_info) {
+      result = compile_gs(dev, tes, tes_desc, NULL, tes_info, 6, gs_info, key, gs_out);
+      tes = gs = NULL;
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
    return VK_SUCCESS;
 
 fail:
    ralloc_free(vs);
    ralloc_free(tcs);
    ralloc_free(tes);
+   ralloc_free(gs);
    ralloc_free(vs_inputs);
    MALI_PER_ARCH(tess_shaders_unref)(dev, out);
    return result;
+}
+
+VkResult
+MALI_PER_ARCH(shader_compile_tess)(struct mali_device *dev,
+                                   const struct mali_shader_compile_info *vs_info,
+                                   const struct mali_shader_compile_info *tcs_info,
+                                   const struct mali_shader_compile_info *tes_info,
+                                   const blake3_hash key, struct mali_tess_shaders *out)
+{
+   return compile_tess(dev, vs_info, tcs_info, tes_info, NULL, key, out, NULL);
+}
+
+VkResult
+MALI_PER_ARCH(shader_compile_tess_gs)(struct mali_device *dev,
+                                      const struct mali_shader_compile_info *vs_info,
+                                      const struct mali_shader_compile_info *tcs_info,
+                                      const struct mali_shader_compile_info *tes_info,
+                                      const struct mali_shader_compile_info *gs_info,
+                                      const blake3_hash key, struct mali_tess_shaders *out,
+                                      struct mali_gs_shaders *gs_out)
+{
+   return compile_tess(dev, vs_info, tcs_info, tes_info, gs_info, key, out, gs_out);
 }
 
 void

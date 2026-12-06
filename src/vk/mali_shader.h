@@ -664,6 +664,15 @@ MALI_PER_CSF_ARCH_DECL(VkResult, shader_compile_tess,
                         struct mali_tess_shaders *out));
 MALI_PER_CSF_ARCH_DECL(void, tess_shaders_unref,
                        (struct mali_device *dev, struct mali_tess_shaders *t));
+/* Tessellation with a geometry shader: the evaluation shader feeds the
+ * geometry shader as its vertex shader would (gs->sw_vs; t->tes NULL).
+ * Consumes the four NIRs. */
+MALI_PER_CSF_ARCH_DECL(VkResult, shader_compile_tess_gs,
+                       (struct mali_device *dev, const struct mali_shader_compile_info *vs,
+                        const struct mali_shader_compile_info *tcs,
+                        const struct mali_shader_compile_info *tes,
+                        const struct mali_shader_compile_info *gs, const blake3_hash key,
+                        struct mali_tess_shaders *out, struct mali_gs_shaders *gs_out));
 #endif
 
 /* Driver-side NIR lowering entry points (mali_nir_*.c). */

@@ -141,7 +141,7 @@ pipeline_cmd_bind(struct vk_command_buffer *cmd, struct vk_pipeline *pipeline)
  * programs (struct mali_gs_shaders, struct mali_tess_shaders): each is an
  * executable of the stage it carries out, and the program that runs two
  * stages at once (the vertex shader fused into the next one) lists both. */
-#define MALI_MAX_EXECUTABLES 6
+#define MALI_MAX_EXECUTABLES 7
 
 struct mali_executable {
    const struct mali_shader *s;
@@ -174,7 +174,18 @@ pipeline_executables(struct vk_pipeline *vp, struct mali_executable out[MALI_MAX
 #if MALI_WITH_POLY && PAN_ARCH >= 10
    if (p->gs) {
       const VkShaderStageFlags fused = p->gs->sw_vs ? 0 : VK_SHADER_STAGE_VERTEX_BIT;
-      add_executable(out, &n, p->gs->sw_vs, VK_SHADER_STAGE_VERTEX_BIT, "Vertex shader");
+      if (p->tess) {
+         /* Tessellation with a geometry shader: the evaluation shader is
+          * the geometry shader's input stage. */
+         const VkShaderStageFlags tfused = p->tess->sw_vs ? 0 : VK_SHADER_STAGE_VERTEX_BIT;
+         add_executable(out, &n, p->tess->sw_vs, VK_SHADER_STAGE_VERTEX_BIT, "Vertex shader");
+         add_executable(out, &n, p->tess->tcs, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | tfused,
+                        "Tessellation control shader");
+         add_executable(out, &n, p->gs->sw_vs, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                        "Tessellation evaluation shader");
+      } else {
+         add_executable(out, &n, p->gs->sw_vs, VK_SHADER_STAGE_VERTEX_BIT, "Vertex shader");
+      }
       add_executable(out, &n, p->gs->main, VK_SHADER_STAGE_GEOMETRY_BIT | fused,
                      "Geometry shader");
       add_executable(out, &n, p->gs->count, VK_SHADER_STAGE_GEOMETRY_BIT | fused,
@@ -1179,9 +1190,6 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    if (!tcs != !tes)
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                        "tessellation needs both a control and an evaluation shader");
-   if (tes && gs)
-      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "tessellation with a geometry shader is not supported");
 
    struct vk_graphics_pipeline_all_state all;
    struct vk_graphics_pipeline_state state = {0};
@@ -1239,7 +1247,71 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    /* A geometry shader: its shaders are compiled with the vertex
     * shader's, not looked up in the cache (mali_shader.c, "Geometry
     * shaders"); the draw's vertex shader is the rasterization shader. */
-   if (gs) {
+   if (gs && tes) {
+      /* Tessellation with a geometry shader: both sets, compiled each time
+       * (not in the pipeline cache, which keeps one set per key). */
+      gs_shaders = vk_zalloc(&dev->vk.alloc, sizeof(*gs_shaders), 8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      tess_shaders = vk_zalloc(&dev->vk.alloc, sizeof(*tess_shaders), 8,
+                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!gs_shaders || !tess_shaders) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto out;
+      }
+      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+         result = VK_PIPELINE_COMPILE_REQUIRED;
+         goto out;
+      }
+      const int64_t tg_start = os_time_get_nano();
+      _mesa_blake3_init(&h);
+      _mesa_blake3_update(&h, "tg", 2);
+      _mesa_blake3_update(&h, vs->stage_hash, sizeof(vs->stage_hash));
+      _mesa_blake3_update(&h, tcs->stage_hash, sizeof(tcs->stage_hash));
+      _mesa_blake3_update(&h, tes->stage_hash, sizeof(tes->stage_hash));
+      _mesa_blake3_update(&h, gs->stage_hash, sizeof(gs->stage_hash));
+      hash_layout(&h, layout);
+      _mesa_blake3_update(&h, &view_mask, sizeof(view_mask));
+      const uint32_t patch_size =
+         state.ts && !BITSET_TEST(state.dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS)
+            ? state.ts->patch_control_points
+            : 0;
+      _mesa_blake3_update(&h, &patch_size, sizeof(patch_size));
+      _mesa_blake3_update(&h, &vs->noperspective, sizeof(vs->noperspective));
+      _mesa_blake3_final(&h, gs->key);
+      memcpy(tes->key, gs->key, sizeof(gs->key));
+      result = stage_to_nir(dev, flags, vs);
+      if (result == VK_SUCCESS)
+         result = stage_to_nir(dev, flags, tcs);
+      if (result == VK_SUCCESS)
+         result = stage_to_nir(dev, flags, tes);
+      if (result == VK_SUCCESS)
+         result = stage_to_nir(dev, flags, gs);
+      if (result != VK_SUCCESS)
+         goto out;
+      const struct mali_shader_compile_info vs_info = {
+         .nir = vs->nir, .rs = &vs->rs, .layout = layout, .state = &state,
+      };
+      const struct mali_shader_compile_info tcs_info = {
+         .nir = tcs->nir, .rs = &tcs->rs, .layout = layout, .state = &state,
+      };
+      const struct mali_shader_compile_info tes_info = {
+         .nir = tes->nir, .rs = &tes->rs, .layout = layout, .state = &state,
+      };
+      const struct mali_shader_compile_info gs_info = {
+         .nir = gs->nir, .rs = &gs->rs, .layout = layout, .state = &state,
+         .noperspective = vs->noperspective,
+      };
+      vs->nir = tcs->nir = tes->nir = gs->nir = NULL;
+      result = MALI_PER_ARCH(shader_compile_tess_gs)(dev, &vs_info, &tcs_info, &tes_info, &gs_info,
+                                                     gs->key, tess_shaders, gs_shaders);
+      if (result != VK_SUCCESS)
+         goto out;
+      vs->shader = mali_shader_ref(gs_shaders->rast);
+      MALI_PER_ARCH(meta_tess_warm)(dev, tess_shaders->mode == TESS_PRIMITIVE_ISOLINES ? 0
+                                         : tess_shaders->mode == TESS_PRIMITIVE_QUADS ? 2
+                                                                                      : 1);
+      gs->duration_ns = os_time_get_nano() - tg_start;
+   } else if (gs) {
       gs_shaders = vk_zalloc(&dev->vk.alloc, sizeof(*gs_shaders), 8,
                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!gs_shaders) {

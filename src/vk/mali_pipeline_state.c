@@ -959,9 +959,11 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
           * the evaluation shader's vertex order (it does not read
           * poly_tess_params.ccw), so the front face follows the vertex order
           * and the domain origin here instead, as on Asahi
-          * (hk_cmd_draw.c): each turns the triangles over. Tessellation
-          * never comes with a geometry shader here (mali_pipeline.c). */
-         if (in->has_tess)
+          * (hk_cmd_draw.c): each turns the triangles over. With a geometry
+          * shader, the evaluation shader runs as a compute shader that reads
+          * the tessellator's indices in the evaluation shader's order
+          * (poly_load_tes_index), so the triangles are in order already. */
+         if (in->has_tess && !in->has_gs)
             cfg.front_face_ccw ^=
                in->tess_ccw ^ (in->dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
 #endif

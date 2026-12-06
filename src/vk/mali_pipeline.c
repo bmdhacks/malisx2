@@ -829,7 +829,7 @@ hash_fs_state(struct mesa_blake3 *ctx, const struct mali_device *dev,
     * the sample count it tests (0 when dynamic) and, for v7's tile read,
     * the depth format. Hashed only for a shader that has it, so every
     * other key stays as it was. */
-   if (MALI_PER_ARCH(shader_fs_depth_bounds)(dev, state)) {
+   if (MALI_PER_ARCH(shader_fs_depth_bounds)(state)) {
       const uint32_t db[3] = {
          1,
          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ? 0
@@ -1404,7 +1404,7 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
     * shader divides by W. */
    assert(!fs || !(fs->shader->info.varyings.noperspective & ~vs->noperspective));
    if (!fs && (vs_writes_clip_distances(vs->shader) ||
-               MALI_PER_ARCH(shader_fs_depth_bounds)(dev, &state))) {
+               MALI_PER_ARCH(shader_fs_depth_bounds)(&state))) {
       clip_fs_key(dev, &state, vs->shader, clip.key);
       if (!stage_lookup(dev, cache, &clip)) {
          if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {

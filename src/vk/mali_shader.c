@@ -2227,16 +2227,10 @@ lower_clip_distance_fs(nir_shader *nir, const struct pan_varying_layout *vs_layo
  * fragment's write and after every earlier fragment's.
  */
 
-/* Only with depthBounds enabled: without it the test is never on, and a
- * pipeline that leaves the enable dynamic (as layers over D3D do on every
- * pipeline) would otherwise pay for a test it cannot turn on, with its
- * depth/stencil update late wherever it writes depth. */
 bool
-MALI_PER_ARCH(shader_fs_depth_bounds)(const struct mali_device *dev,
-                                      const struct vk_graphics_pipeline_state *state)
+MALI_PER_ARCH(shader_fs_depth_bounds)(const struct vk_graphics_pipeline_state *state)
 {
-   if (!dev->vk.enabled_features.depthBounds || !state || !state->rp ||
-       !vk_format_has_depth(state->rp->depth_attachment_format))
+   if (!state || !state->rp || !vk_format_has_depth(state->rp->depth_attachment_format))
       return false;
    if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE))
       return true;
@@ -2333,12 +2327,10 @@ lower_depth_bounds(nir_shader *nir, const struct vk_graphics_pipeline_state *sta
    nir_push_if(&b, nir_fneu_imm(&b, lo, -INFINITY));
    if (single) {
       nir_def *z = load_stored_depth(&b, state, nir_imm_int(&b, 0));
-      nir_demote_if(&b, nir_inot(&b, nir_iand(&b, nir_fge(&b, z, lo), nir_fge(&b, hi, z))));
+      nir_demote_if(&b, nir_ior(&b, nir_flt(&b, z, lo), nir_flt(&b, hi, z)));
    } else {
       nir_def *in = nir_load_sample_mask_in(&b);
       pass = nir_imm_int(&b, 0);
-      /* 4 samples at most: the counts offered are 1 and 4
-       * (mali_physical_device.c MALI_SUPPORTED_SAMPLE_COUNTS). */
       for (unsigned s = 0; s < 4; s++) {
          nir_push_if(&b, nir_test_mask(&b, in, BITFIELD_BIT(s)));
          nir_def *z = load_stored_depth(&b, state, nir_imm_int(&b, s));
@@ -3121,7 +3113,7 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
          nir->info.fs.color_is_dual_source = false;
          NIR_PASS(_, nir, nir_opt_dce);
       }
-      if (!info->meta && MALI_PER_ARCH(shader_fs_depth_bounds)(dev, state)) {
+      if (!info->meta && MALI_PER_ARCH(shader_fs_depth_bounds)(state)) {
          lower_depth_bounds(nir, state);
          s->fs.depth_bounds = true;
       }

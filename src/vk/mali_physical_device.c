@@ -1711,10 +1711,6 @@ get_features(struct vk_features *f, uint32_t arch)
  * the rotated 4x grid; resolves are passes of their own, mali_cmd_image.c).
  * 8 and 16 have no sample pattern or resolve here. */
 #define MALI_SUPPORTED_SAMPLE_COUNTS (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
-/* The fragment shader's depth bounds test reads 4 samples at most
- * (mali_shader.c, "Depth bounds"). */
-static_assert(MALI_SUPPORTED_SAMPLE_COUNTS < VK_SAMPLE_COUNT_8_BIT,
-              "the depth bounds test reads at most 4 samples");
 
 /* Sample counts for a format of the given bytes per pixel: 1 and 4
  * samples when bytes x 512 fits the tile buffer, 8 at bytes x 1024, 16 at

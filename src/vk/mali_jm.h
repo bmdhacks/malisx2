@@ -370,9 +370,11 @@ struct mali_jm_cmd {
     * MALISX2_MEASURE's "timing" mode is on. */
    struct mali_measure_cmd *measure;
 
-   /* Occlusion queries that ended inside the open render pass: the GPU
-    * addresses (uint64_t) of their availability words, set by Write Value
-    * jobs behind the pass's fragment jobs (mali_jm_query.c). */
+   /* Queries that end behind the open render pass's fragment jobs, in
+    * Write Value jobs written when it ends (mali_jm_query.c), as GPU
+    * addresses (uint64_t): an occlusion query's availability word; or a
+    * timestamp written inside the pass at a stage with fragment work, as
+    * its value word with bit 0 set, then its availability word. */
    struct util_dynarray oq_done;
 #if PAN_ARCH < 9
    /* Tiler jobs written and waiting to be linked into the open batch's

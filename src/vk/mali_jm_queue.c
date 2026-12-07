@@ -226,25 +226,22 @@ record_fault(struct mali_device *dev, const struct kb_jm_event *ev, const char *
  * mali_jm_overlap), at the submit that closes it:
  *
  *   malisx2 overlap: t <ms> level <a>-><b> wait <%> (newest <%> older <%>
- *   unsubmitted <%> present <%>) present idle <%> busy <%> submits <n>
- *   behind <n> presents <n>
+ *   unsubmitted <%>) busy <%> submits <n> behind <n>
  *
  * Shares are of the window's wall time. wait is what the controller read
  * (mali_device::gpu_wait_ns). Its parts: sleeping host waits on GPU work
  * whose newest awaited submission was the newest submitted (nothing queued
  * behind it: a readback or a wait for idle) or an older one (later work
- * queued: the GPU is behind), on a sync not submitted yet, and the time the
- * window held the application with GPU work still running at the acquire.
- * present idle: the same with the GPU idle at the acquire (not counted).
+ * queued: the GPU is behind), and on a sync not submitted yet.
  * busy: the time with a submission outstanding, from its submit until its
  * completion was read (an upper bound: events are read on demand).
  * behind: submits that found earlier work still running.
  */
 struct mali_jm_overlap_log {
    int64_t t0, window_start, busy_from;
-   uint64_t newest_ns, older_ns, unsub_ns, present_ns, present_idle_ns, busy_ns;
+   uint64_t newest_ns, older_ns, unsub_ns, busy_ns;
    uint64_t wait_ns;   /* mali_device::gpu_wait_ns at the window's start */
-   uint32_t submits, behind, presents;
+   uint32_t submits, behind;
 };
 
 static void
@@ -271,19 +268,6 @@ mali_jm_overlap_note_wait(struct mali_device *dev, uint64_t req, int64_t ns)
       q->ovl_log->older_ns += ns;
 }
 
-void
-mali_jm_overlap_note_present(struct mali_device *dev, int64_t ns, bool gpu)
-{
-   struct mali_jm_queue *q = dev->jm ? dev->jm->queue : NULL;
-   if (!q || !q->ovl_log)
-      return;
-   q->ovl_log->presents++;
-   if (gpu)
-      q->ovl_log->present_ns += ns;
-   else
-      q->ovl_log->present_idle_ns += ns;
-}
-
 /* At a submit (dev->lock held), after the controller's step: a window
  * closed when its start moved. */
 static void
@@ -308,13 +292,11 @@ overlap_log_submit(struct mali_device *dev, struct mali_jm_queue *q, uint32_t fr
       const double len = (double)(now - l->window_start) / 100.0;
       const uint64_t wait = p_atomic_read(&dev->gpu_wait_ns);
       mesa_logi("malisx2 overlap: t %lld level %u->%u wait %.1f (newest %.1f older %.1f "
-                "unsubmitted %.1f present %.1f) present idle %.1f busy %.1f submits %u "
-                "behind %u presents %u",
+                "unsubmitted %.1f) busy %.1f submits %u behind %u",
                 (long long)((now - l->t0) / 1000000), from, q->overlap.level,
                 (double)(wait - l->wait_ns) / len, (double)l->newest_ns / len,
-                (double)l->older_ns / len, (double)l->unsub_ns / len,
-                (double)l->present_ns / len, (double)l->present_idle_ns / len,
-                (double)l->busy_ns / len, l->submits, l->behind, l->presents);
+                (double)l->older_ns / len, (double)l->unsub_ns / len, (double)l->busy_ns / len,
+                l->submits, l->behind);
    }
    const struct mali_jm_overlap_log keep = {
       .t0 = l->t0, .window_start = q->overlap.window_start, .busy_from = l->busy_from,

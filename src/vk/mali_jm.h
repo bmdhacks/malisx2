@@ -1355,11 +1355,8 @@ mali_jm_overlap_step(struct mali_jm_overlap *o, int64_t now, uint64_t wait_ns)
 struct mali_jm_overlap_log;
 
 /* MALISX2_MEASURE=overlap, with dev->lock held: a host wait slept ns on
- * GPU work up to submission req (0: on a sync not submitted yet), and the
- * window held the application ns between a present and the next acquire,
- * with GPU work still running at the acquire (gpu) or not. */
+ * GPU work up to submission req (0: on a sync not submitted yet). */
 void mali_jm_overlap_note_wait(struct mali_device *dev, uint64_t req, int64_t ns);
-void mali_jm_overlap_note_present(struct mali_device *dev, int64_t ns, bool gpu);
 
 struct mali_jm_queue {
    struct mali_device *dev;
@@ -1377,11 +1374,6 @@ struct mali_jm_queue {
    uint64_t completed_seq;
    /* Draw-job overlap (struct mali_jm_overlap), stepped at each submit. */
    struct mali_jm_overlap overlap;
-   /* When the last vkQueueSignalReleaseImageANDROID returned (0: none
-    * since the last acquire): the window holds the application back
-    * between it and the next acquire while the GPU is behind
-    * (mali_wsi.c). */
-   int64_t present_ns;
    /* MALISX2_MEASURE=overlap: the controller's windows in the log
     * (mali_jm_queue.c); NULL when the mode is off. */
    struct mali_jm_overlap_log *ovl_log;

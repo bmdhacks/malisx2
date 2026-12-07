@@ -34,7 +34,6 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "util/format/u_format.h"
 #include "util/log.h"
-#include "util/os_time.h"
 #include "util/stack_array.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
@@ -836,15 +835,11 @@ mali_wsi_ahb_image_layout(struct mali_device *dev, struct mali_image *image,
 /* ---------------------------------------------------------------------- */
 /* Acquire                                                                 */
 
-MALI_PER_ARCH_DECL(void, wsi_acquired, (struct mali_device *dev));
-
 VkResult
 mali_wsi_acquire(struct mali_device *dev, int fd, VkSemaphore semaphore, VkFence fence)
 {
    VkDevice dev_h = mali_device_to_handle(dev);
    VkResult result = VK_SUCCESS;
-
-   mali_arch_dispatch(mali_device_physical(dev)->arch, wsi_acquired, dev);
 
    /*
     * The driver owns fd whatever happens (the VK_ANDROID_native_buffer
@@ -936,47 +931,6 @@ mali_wsi_release(struct mali_queue *queue, uint32_t count, const VkSemaphore *se
 #else /* PAN_ARCH */
 
 /* ---------------------------------------------------------------------- */
-/* Acquire (per architecture)                                              */
-
-void MALI_PER_ARCH(wsi_acquired)(struct mali_device *dev);
-
-/*
- * The application is back from the window's queue. On Android a present
- * returns only when the window takes the buffer and an acquire only when
- * it gives one back; while the GPU is behind, the window holds the
- * application there, and no wait of ours sees it. On the job manager that
- * time counts as waiting for GPU work (mali_device::gpu_wait_ns, the
- * draw-job overlap's signal) when GPU work is still running at the
- * acquire: the time from the last present's release to now. With the GPU
- * idle by then, the window held the application for the display, not for
- * the GPU.
- */
-void
-MALI_PER_ARCH(wsi_acquired)(struct mali_device *dev)
-{
-#if PAN_ARCH < 10
-   struct mali_jm_device *jd = dev->jm;
-   if (!jd || !jd->queue)
-      return;
-   pthread_mutex_lock(&dev->lock);
-   struct mali_jm_queue *q = jd->queue;
-   if (q->present_ns) {
-      mali_jm_drain_locked(dev);
-      const int64_t ns = os_time_get_nano() - q->present_ns;
-      const bool gpu = q->completed_seq < q->seq;
-      if (gpu)
-         p_atomic_add(&dev->gpu_wait_ns, (uint64_t)ns);
-      if (unlikely(q->ovl_log))
-         mali_jm_overlap_note_present(dev, ns, gpu);
-      q->present_ns = 0;
-   }
-   pthread_mutex_unlock(&dev->lock);
-#else
-   (void)dev;
-#endif
-}
-
-/* ---------------------------------------------------------------------- */
 /* Release (per architecture: see the file comment)                        */
 
 /* How many uint64_t slots a mali_sync's req[] holds here: the done value
@@ -1045,11 +999,6 @@ MALI_PER_ARCH(wsi_release)(struct mali_queue *queue, uint32_t count, const VkSem
                                          vk_Result_to_str(result));
       goto out;
    }
-
-#if PAN_ARCH < 10
-   if (dev->jm && dev->jm->queue)
-      dev->jm->queue->present_ns = os_time_get_nano();
-#endif
 
    /* Waiting consumes the payloads. */
    for (uint32_t i = 0; i < count; i++) {

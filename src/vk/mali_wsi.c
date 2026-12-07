@@ -962,8 +962,12 @@ MALI_PER_ARCH(wsi_acquired)(struct mali_device *dev)
    struct mali_jm_queue *q = jd->queue;
    if (q->present_ns) {
       mali_jm_drain_locked(dev);
-      if (q->completed_seq < q->seq)
-         p_atomic_add(&dev->gpu_wait_ns, (uint64_t)(os_time_get_nano() - q->present_ns));
+      const int64_t ns = os_time_get_nano() - q->present_ns;
+      const bool gpu = q->completed_seq < q->seq;
+      if (gpu)
+         p_atomic_add(&dev->gpu_wait_ns, (uint64_t)ns);
+      if (unlikely(q->ovl_log))
+         mali_jm_overlap_note_present(dev, ns, gpu);
       q->present_ns = 0;
    }
    pthread_mutex_unlock(&dev->lock);

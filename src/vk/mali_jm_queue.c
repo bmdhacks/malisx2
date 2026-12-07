@@ -218,6 +218,111 @@ record_fault(struct mali_device *dev, const struct kb_jm_event *ev, const char *
    mali_device_record_fault(dev, &f);
 }
 
+/* ---------------------------------------------------------------------- */
+/* MALISX2_MEASURE=overlap                                                 */
+
+/*
+ * One log line per window of the draw-job overlap controller (struct
+ * mali_jm_overlap), at the submit that closes it:
+ *
+ *   malisx2 overlap: t <ms> level <a>-><b> wait <%> (newest <%> older <%>
+ *   unsubmitted <%> present <%>) present idle <%> busy <%> submits <n>
+ *   behind <n> presents <n>
+ *
+ * Shares are of the window's wall time. wait is what the controller read
+ * (mali_device::gpu_wait_ns). Its parts: sleeping host waits on GPU work
+ * whose newest awaited submission was the newest submitted (nothing queued
+ * behind it: a readback or a wait for idle) or an older one (later work
+ * queued: the GPU is behind), on a sync not submitted yet, and the time the
+ * window held the application with GPU work still running at the acquire.
+ * present idle: the same with the GPU idle at the acquire (not counted).
+ * busy: the time with a submission outstanding, from its submit until its
+ * completion was read (an upper bound: events are read on demand).
+ * behind: submits that found earlier work still running.
+ */
+struct mali_jm_overlap_log {
+   int64_t t0, window_start, busy_from;
+   uint64_t newest_ns, older_ns, unsub_ns, present_ns, present_idle_ns, busy_ns;
+   uint64_t wait_ns;   /* mali_device::gpu_wait_ns at the window's start */
+   uint32_t submits, behind, presents;
+};
+
+static void
+overlap_log_idle(struct mali_jm_queue *q)
+{
+   struct mali_jm_overlap_log *l = q->ovl_log;
+   if (l->busy_from && q->completed_seq >= q->seq) {
+      l->busy_ns += os_time_get_nano() - l->busy_from;
+      l->busy_from = 0;
+   }
+}
+
+void
+mali_jm_overlap_note_wait(struct mali_device *dev, uint64_t req, int64_t ns)
+{
+   struct mali_jm_queue *q = dev->jm ? dev->jm->queue : NULL;
+   if (!q || !q->ovl_log)
+      return;
+   if (!req)
+      q->ovl_log->unsub_ns += ns;
+   else if (req >= q->seq)
+      q->ovl_log->newest_ns += ns;
+   else
+      q->ovl_log->older_ns += ns;
+}
+
+void
+mali_jm_overlap_note_present(struct mali_device *dev, int64_t ns, bool gpu)
+{
+   struct mali_jm_queue *q = dev->jm ? dev->jm->queue : NULL;
+   if (!q || !q->ovl_log)
+      return;
+   q->ovl_log->presents++;
+   if (gpu)
+      q->ovl_log->present_ns += ns;
+   else
+      q->ovl_log->present_idle_ns += ns;
+}
+
+/* At a submit (dev->lock held), after the controller's step: a window
+ * closed when its start moved. */
+static void
+overlap_log_submit(struct mali_device *dev, struct mali_jm_queue *q, uint32_t from,
+                   int64_t now)
+{
+   struct mali_jm_overlap_log *l = q->ovl_log;
+   l->submits++;
+   if (q->completed_seq < q->seq)
+      l->behind++;
+   else if (!l->busy_from)
+      l->busy_from = now;
+   if (q->overlap.window_start == l->window_start)
+      return;
+   if (!l->window_start) {
+      l->t0 = now;
+   } else {
+      if (l->busy_from) {
+         l->busy_ns += now - l->busy_from;
+         l->busy_from = now;
+      }
+      const double len = (double)(now - l->window_start) / 100.0;
+      const uint64_t wait = p_atomic_read(&dev->gpu_wait_ns);
+      mesa_logi("malisx2 overlap: t %lld level %u->%u wait %.1f (newest %.1f older %.1f "
+                "unsubmitted %.1f present %.1f) present idle %.1f busy %.1f submits %u "
+                "behind %u presents %u",
+                (long long)((now - l->t0) / 1000000), from, q->overlap.level,
+                (double)(wait - l->wait_ns) / len, (double)l->newest_ns / len,
+                (double)l->older_ns / len, (double)l->unsub_ns / len,
+                (double)l->present_ns / len, (double)l->present_idle_ns / len,
+                (double)l->busy_ns / len, l->submits, l->behind, l->presents);
+   }
+   const struct mali_jm_overlap_log keep = {
+      .t0 = l->t0, .window_start = q->overlap.window_start, .busy_from = l->busy_from,
+      .wait_ns = q->overlap.window_wait,
+   };
+   *l = keep;
+}
+
 static void
 process_event(struct mali_device *dev, const struct kb_jm_event *ev)
 {
@@ -276,8 +381,11 @@ process_event(struct mali_device *dev, const struct kb_jm_event *ev)
                       event_code_name(ev->event_code));
       }
    }
-   if ((u & MALI_JM_UDATA_TRACKER) && jd->queue && ev->udata[0] > jd->queue->completed_seq)
+   if ((u & MALI_JM_UDATA_TRACKER) && jd->queue && ev->udata[0] > jd->queue->completed_seq) {
       jd->queue->completed_seq = ev->udata[0];
+      if (unlikely(jd->queue->ovl_log))
+         overlap_log_idle(jd->queue);
+   }
 }
 
 /* Read every pending event without blocking. With dev->lock held. */
@@ -1229,9 +1337,12 @@ submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
    if (result == VK_SUCCESS) {
       if (built) {
          mali_jm_heap_note_submit(jd, q->submit_tiled, q->submit_heap_waits);
-         if (mali_jm_overlap_step(&q->overlap, os_time_get_nano(),
-                                  p_atomic_read(&dev->gpu_wait_ns)))
+         const int64_t now = os_time_get_nano();
+         const uint32_t from = q->overlap.level;
+         if (mali_jm_overlap_step(&q->overlap, now, p_atomic_read(&dev->gpu_wait_ns)))
             p_atomic_set(&q->overlap.level, q->overlap.level);
+         if (unlikely(q->ovl_log))
+            overlap_log_submit(dev, q, from, now);
          q->seq++;
          q->tracker = tracker;
          /* Everything already finished and was read meanwhile. */
@@ -1464,6 +1575,12 @@ MALI_PER_ARCH(queue_init)(struct mali_device *dev, struct mali_queue *queue)
    if (!q)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    q->dev = dev;
+   if (mali_measure_overlap()) {
+      q->ovl_log = vk_zalloc(&dev->vk.alloc, sizeof(*q->ovl_log), 8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (q->ovl_log)
+         mesa_logi("malisx2: measurement: overlap windows in the log");
+   }
 
    pthread_mutex_lock(&dev->lock);
    jd->queue = q;
@@ -1486,5 +1603,6 @@ MALI_PER_ARCH(queue_finish)(struct mali_device *dev, struct mali_queue *queue)
    pthread_mutex_unlock(&dev->lock);
    queue->jm = NULL;
    queue->fe = NULL;
+   vk_free(&dev->vk.alloc, q->ovl_log);
    vk_free(&dev->vk.alloc, q);
 }

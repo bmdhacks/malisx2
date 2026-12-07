@@ -20,11 +20,15 @@
  *  - cpuprof: how much CPU time each application thread spends inside the
  *    driver, by entry point (cpuprof.c). It writes no files: each thread
  *    logs its totals about once a second.
+ *  - overlap: the job manager's draw-job overlap controller (mali_jm.h,
+ *    struct mali_jm_overlap), one log line per 100 ms window: its level,
+ *    the waits it reacted to by kind, and how long the GPU had work
+ *    (mali_jm_queue.c). No files.
  *
  * One configuration string, from the environment variable MALISX2_MEASURE
  * or, on Android, the property debug.malisx2.measure:
  *
- *   timing | draws | csf | both | shaders | cpuprof | off, then any of
+ *   timing | draws | csf | both | shaders | cpuprof | overlap | off, then any of
  *   dir=PATH chunk=N ring=N start=N count=N csfmax=N trigger=PATH direct,
  *   comma-separated
  *
@@ -35,8 +39,9 @@
  * directory).
  *
  * With neither set, dev->measure and every cmd->measure are NULL and the
- * driver pays one pointer test per hook. shaders and cpuprof work without
- * dev->measure and take none of the options (shaders writes under dir=).
+ * driver pays one pointer test per hook. shaders, cpuprof and overlap work
+ * without dev->measure and take none of the options (shaders writes under
+ * dir=).
  */
 
 #ifndef MALI_MEASURE_H
@@ -74,6 +79,7 @@ struct mali_measure_config {
    bool csf;               /* command-stream capture */
    bool shaders;           /* every compiled shader, to <dir>/shaders */
    bool cpuprof;           /* driver CPU time per thread, logged (cpuprof.c) */
+   bool overlap;           /* the draw-job overlap controller, logged */
    char dir[512];          /* output directory, created if missing */
    uint32_t chunk;         /* submits per timing file */
    uint32_t ring;          /* timing files and captures kept; 0 = all */
@@ -109,6 +115,10 @@ const char *mali_measure_shader_dir(void);
 /* Whether the "cpuprof" mode is on (read from the environment or property
  * each call; vkCreateDevice calls it once). */
 bool mali_measure_cpuprof(void);
+
+/* Whether the "overlap" mode is on (read like mali_measure_cpuprof; the
+ * job-manager queue calls it once). */
+bool mali_measure_overlap(void);
 
 /* ---------------------------------------------------------------------- */
 /* CPU profile (cpuprof.c)                                                 */

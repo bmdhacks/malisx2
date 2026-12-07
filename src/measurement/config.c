@@ -142,10 +142,12 @@ mali_measure_config_parse(const char *str, struct mali_measure_config *c,
             c->shaders = true;
          } else if (len == 7 && !strncmp(p, "cpuprof", 7)) {
             c->cpuprof = true;
+         } else if (len == 7 && !strncmp(p, "overlap", 7)) {
+            c->overlap = true;
          } else if (len == 6 && !strncmp(p, "direct", 6)) {
             c->direct = true;
          } else if (len == 3 && !strncmp(p, "off", 3)) {
-            c->timing = c->draws = c->csf = c->shaders = c->cpuprof = false;
+            c->timing = c->draws = c->csf = c->shaders = c->cpuprof = c->overlap = false;
          } else {
             ok = false;
          }
@@ -801,6 +803,13 @@ mali_measure_cpuprof(void)
 {
    struct mali_measure_config c;
    return config_read(&c) && c.cpuprof;
+}
+
+bool
+mali_measure_overlap(void)
+{
+   struct mali_measure_config c;
+   return config_read(&c) && c.overlap;
 }
 
 /* ---------------------------------------------------------------------- */

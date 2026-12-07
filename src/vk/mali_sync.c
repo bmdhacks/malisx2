@@ -284,6 +284,7 @@ sync_wait_many(struct vk_device *vkdev, uint32_t count,
       struct pollfd fds[16];
       uint32_t nfds = 0, signaled = 0;
       bool gpu_pending = false;
+      uint64_t req = 0;   /* the newest submission waited for */
       for (uint32_t i = 0; i < count; i++) {
          struct mali_sync *s = to_sync(waits[i].sync);
          if (sync_is_signaled(dev, s, pending)) {
@@ -292,6 +293,8 @@ sync_wait_many(struct vk_device *vkdev, uint32_t count,
             fds[nfds++] = (struct pollfd){.fd = s->fd, .events = POLLIN};
          } else {
             gpu_pending = true;
+            if (s->submitted)
+               req = MAX2(req, s->req[0]);
          }
       }
       if ((any && signaled) || signaled == count) {
@@ -331,8 +334,13 @@ sync_wait_many(struct vk_device *vkdev, uint32_t count,
       } else {
          const int64_t slept_from = os_time_get_nano();
          MALI_PER_ARCH(queue_sleep)(dev, until);
-         if (gpu_pending)
-            p_atomic_add(&dev->gpu_wait_ns, (uint64_t)(os_time_get_nano() - slept_from));
+         if (gpu_pending) {
+            const int64_t ns = os_time_get_nano() - slept_from;
+            p_atomic_add(&dev->gpu_wait_ns, (uint64_t)ns);
+#if PAN_ARCH < 10
+            mali_jm_overlap_note_wait(dev, req, ns);
+#endif
+         }
       }
       dev->stats.wakeups++;
    }

@@ -83,6 +83,8 @@
 #define mali_jm_measure_info MALI_PER_ARCH(jm_measure_info)
 #define mali_jm_measure_reached MALI_PER_ARCH(jm_measure_reached)
 #define mali_jm_measure_shader MALI_PER_ARCH(jm_measure_shader)
+#define mali_jm_overlap_note_present MALI_PER_ARCH(jm_overlap_note_present)
+#define mali_jm_overlap_note_wait MALI_PER_ARCH(jm_overlap_note_wait)
 #define mali_jm_measure_submit MALI_PER_ARCH(jm_measure_submit)
 #define mali_jm_sync_file_finish MALI_PER_ARCH(jm_sync_file_finish)
 #define mali_jm_wait_locked MALI_PER_ARCH(jm_wait_locked)

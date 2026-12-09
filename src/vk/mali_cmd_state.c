@@ -15,7 +15,9 @@
 
 #include "vk_buffer.h"
 #include "vk_command_pool.h"
+#include "vk_common_entrypoints.h"
 #include "vk_descriptor_update_template.h"
+#include "vk_log.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
 
@@ -202,38 +204,12 @@ MALI_PER_ARCH(CmdBindIndexBuffer2KHR)(VkCommandBuffer commandBuffer, VkBuffer bu
 /* ---------------------------------------------------------------------- */
 /* FAU                                                                     */
 
-/* The FAU block of s (total words) at out, whose GPU address is self.
- * Inlined into cmd_gfx_fau, which every draw runs. */
+/* The dynamic offsets of s's FAU block, after its sysvals, push constants,
+ * constants and pushed uniform-buffer words. */
 static ALWAYS_INLINE void
-gfx_fau_fill(const struct mali_shader *s, uint32_t total, const void *sysvals, const void *push,
-             uint32_t push_size, const struct mali_desc_state *desc, uint64_t self, void *out)
+gfx_fau_fill_dyn_offsets(const struct mali_shader *s, uint32_t total,
+                         const struct mali_desc_state *desc, uint64_t *tmp)
 {
-   /* The sysval words the shader reads, with the block's own address in
-    * common.push_uniforms, then its push-constant words (zero past the
-    * end of push). Read in place: this runs twice a draw. */
-   const unsigned push_uniforms_word =
-      offsetof(struct mali_graphics_sysvals, common.push_uniforms) / MALI_FAU_WORD_SIZE;
-   uint64_t tmp[MALI_FAU_WORD_COUNT];
-   unsigned n = 0, w;
-   BITSET_FOREACH_SET(w, s->fau.used_sysvals, MALI_MAX_SYSVAL_FAUS) {
-      tmp[n++] = w == push_uniforms_word ?
-                    self :
-                    mali_sysval_word(sysvals, sizeof(struct mali_graphics_sysvals), w);
-   }
-   const uint32_t push_len = MIN2(push_size, MALI_MAX_PUSH_CONST_FAUS * MALI_FAU_WORD_SIZE);
-   BITSET_FOREACH_SET(w, s->fau.used_push_consts, MALI_MAX_PUSH_CONST_FAUS) {
-      uint64_t v = 0;
-      const uint32_t off = w * MALI_FAU_WORD_SIZE;
-      if (off < push_len)
-         memcpy(&v, (const uint8_t *)push + off, MIN2(push_len - off, sizeof(v)));
-      tmp[n++] = v;
-   }
-   n += mali_shader_fau_consts(&s->fau, &tmp[n]);
-   /* Pushed uniform-buffer words: zero here, copied in by the GPU
-    * (mali_shader.h struct mali_shader_fau). */
-   assert(!s->fau.ubo_push_count || n == s->fau.ubo_push_start);
-   for (unsigned i = n; i < total; i++)
-      tmp[i] = 0;
 #if PAN_ARCH >= 9
    /* The dynamic offsets the shader adds to its uniform buffer loads
     * (mali_shader.c lower_dyn_ubo_offsets), two to a word. */
@@ -251,7 +227,15 @@ gfx_fau_fill(const struct mali_shader *s, uint32_t total, const void *sysvals, c
       memcpy(&tmp[s->fau.dyn_off_start], offs, k * sizeof(offs[0]));
    }
 #endif
+}
 
+/* The block's last words: the dynamic offsets, then the shader's
+ * immediates over whatever they share a word with. */
+static ALWAYS_INLINE void
+gfx_fau_fill_tail(const struct mali_shader *s, uint32_t total, const struct mali_desc_state *desc,
+                  uint64_t *tmp)
+{
+   gfx_fau_fill_dyn_offsets(s, total, desc, tmp);
    pan_fau_foreach_imm(&s->info.fau, i) {
       bool hi = i & 1;
       unsigned idx = i / 2;
@@ -259,8 +243,106 @@ gfx_fau_fill(const struct mali_shader *s, uint32_t total, const void *sysvals, c
       tmp[idx] = (tmp[idx] & ((uint64_t)UINT32_MAX << (32 * !hi))) |
                  ((uint64_t)s->info.fau.words[i].constant << (32 * hi));
    }
+}
+
+/* The sysval word of the block's own address (common.push_uniforms). */
+#define FAU_PUSH_UNIFORMS_WORD                                                 \
+   (offsetof(struct mali_graphics_sysvals, common.push_uniforms) / MALI_FAU_WORD_SIZE)
+
+/* The FAU block of s (total words) at out, whose GPU address is self.
+ * Inlined into cmd_gfx_fau, which every draw runs. */
+static ALWAYS_INLINE void
+gfx_fau_fill(const struct mali_shader *s, uint32_t total, const void *sysvals, const void *push,
+             uint32_t push_size, const struct mali_desc_state *desc, uint64_t self, void *out)
+{
+   /* The sysval words the shader reads, with the block's own address in
+    * common.push_uniforms, then its push-constant words (zero past the
+    * end of push). Read in place: this runs twice a draw. */
+   uint64_t tmp[MALI_FAU_WORD_COUNT];
+   unsigned n = 0, w;
+   BITSET_FOREACH_SET(w, s->fau.used_sysvals, MALI_MAX_SYSVAL_FAUS) {
+      tmp[n++] = w == FAU_PUSH_UNIFORMS_WORD ?
+                    self :
+                    mali_sysval_word(sysvals, sizeof(struct mali_graphics_sysvals), w);
+   }
+   const uint32_t push_len = MIN2(push_size, MALI_MAX_PUSH_CONST_FAUS * MALI_FAU_WORD_SIZE);
+   BITSET_FOREACH_SET(w, s->fau.used_push_consts, MALI_MAX_PUSH_CONST_FAUS) {
+      uint64_t v = 0;
+      const uint32_t off = w * MALI_FAU_WORD_SIZE;
+      if (off < push_len)
+         memcpy(&v, (const uint8_t *)push + off, MIN2(push_len - off, sizeof(v)));
+      tmp[n++] = v;
+   }
+   n += mali_shader_fau_consts(&s->fau, &tmp[n]);
+   /* Pushed uniform-buffer words: zero here, copied in by the GPU
+    * (mali_shader.h struct mali_shader_fau). */
+   assert(!s->fau.ubo_push_count || n == s->fau.ubo_push_start);
+   for (unsigned i = n; i < total; i++)
+      tmp[i] = 0;
+   gfx_fau_fill_tail(s, total, desc, tmp);
 
    memcpy(out, tmp, total * sizeof(tmp[0]));
+}
+
+/*
+ * The same block inside vkCmdDrawRunARMSX2 (struct mali_draw_run_cache):
+ * the shader's block as first built in the run, with every sysval word
+ * read again from this draw's sysvals and the tail written again. The
+ * push-constant, constant and pushed uniform-buffer words are the first
+ * build's: no command of a run changes the push constants. False when the
+ * run has no room for another shader; the caller then builds in full.
+ */
+static bool
+run_fau_fill(struct mali_draw_run_cache *run, const struct mali_shader *s, uint32_t total,
+             const void *sysvals, const void *push, uint32_t push_size,
+             const struct mali_desc_state *desc, uint64_t self, void *out)
+{
+   struct mali_draw_run_fau *f = NULL;
+   for (uint32_t i = 0; i < run->fau_count; i++) {
+      if (run->fau[i].s == s) {
+         f = &run->fau[i];
+         break;
+      }
+   }
+   if (!f) {
+      unsigned imms = 0;
+      pan_fau_foreach_imm(&s->info.fau, i)
+         imms++;
+      if (run->fau_count == MALI_DRAW_RUN_FAUS || imms > MALI_DRAW_RUN_IMMS)
+         return false;
+      f = &run->fau[run->fau_count++];
+      f->s = s;
+      f->sysval_count = 0;
+      unsigned w;
+      BITSET_FOREACH_SET(w, s->fau.used_sysvals, MALI_MAX_SYSVAL_FAUS)
+         f->sysval_word[f->sysval_count++] = w;
+      f->imm_count = 0;
+      pan_fau_foreach_imm(&s->info.fau, i) {
+         f->imm_half[f->imm_count] = i;
+         f->imm_value[f->imm_count] = s->info.fau.words[i].constant;
+         f->imm_count++;
+      }
+      gfx_fau_fill(s, total, sysvals, push, push_size, desc, self, f->words);
+      memcpy(out, f->words, total * sizeof(f->words[0]));
+      return true;
+   }
+
+   uint64_t tmp[MALI_FAU_WORD_COUNT];
+   memcpy(tmp, f->words, total * sizeof(tmp[0]));
+   for (uint32_t i = 0; i < f->sysval_count; i++) {
+      const unsigned w = f->sysval_word[i];
+      tmp[i] =
+         w == FAU_PUSH_UNIFORMS_WORD ?
+            self :
+            mali_sysval_word(sysvals, sizeof(struct mali_graphics_sysvals), w);
+   }
+   gfx_fau_fill_dyn_offsets(s, total, desc, tmp);
+   for (uint32_t i = 0; i < f->imm_count; i++) {
+      const unsigned h = f->imm_half[i];
+      memcpy((uint32_t *)&tmp[h / 2] + (h & 1), &f->imm_value[i], sizeof(uint32_t));
+   }
+   memcpy(out, tmp, total * sizeof(tmp[0]));
+   return true;
 }
 
 uint64_t
@@ -274,6 +356,10 @@ MALI_PER_ARCH(cmd_gfx_fau)(struct mali_cmd_buffer *cmd, const struct mali_shader
    struct mali_ptr p = mali_cmd_alloc(cmd, total * 8, 16);
    if (!p.cpu)
       return 0;
+   if (unlikely(cmd->gfx.draw.run) && push == cmd->push_constants &&
+       run_fau_fill(cmd->gfx.draw.run, s, total, sysvals, push, push_size, &cmd->gfx.desc, p.gpu,
+                    p.cpu))
+      return p.gpu | ((uint64_t)total << 56);
    gfx_fau_fill(s, total, sysvals, push, push_size, &cmd->gfx.desc, p.gpu, p.cpu);
    return p.gpu | ((uint64_t)total << 56);
 }
@@ -803,3 +889,180 @@ MALI_PER_ARCH(CmdPushConstants2KHR)(VkCommandBuffer commandBuffer,
    memcpy(cmd->push_constants + info->offset, info->pValues, info->size);
    cmd->gfx.draw.dirty |= MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU;
 }
+
+#if PAN_ARCH >= 9
+/* ---------------------------------------------------------------------- */
+/* vkCmdDrawRunARMSX2                                                      */
+
+/*
+ * malisx2's own command (the contract is in mali_vk.h). Each group goes
+ * through the functions its ordinary calls reach, without the calls that
+ * would change nothing:
+ *
+ *  - the pipeline is bound at the run's first group and when it differs
+ *    from the group before (a bind of the bound pipeline copies its static
+ *    state again, which nothing in a run changes);
+ *  - scissor and blend constants go to the runtime's setters, which mark
+ *    a value dirty only when it changed;
+ *  - set 0 is bound when the set or one of its offsets differs from the
+ *    bound one (such a bind marks nothing dirty);
+ *  - set 1 is pushed with the bindings of the group's tex_mask whose view,
+ *    or sampler where the binding has one, differs from what the run last
+ *    pushed there, or that the run has not pushed yet; the other bindings
+ *    carry over from that push, as in an ordinary push of fewer bindings.
+ *    What set 1 held before the call is not known here, so the run's first
+ *    push writes all of its group's bindings.
+ *
+ * So a run records, byte for byte, what an application makes with the
+ * ordinary calls when it skips the redundant ones as above, and saves the
+ * calls themselves, their handle lookups and the application's own
+ * bookkeeping of what is bound.
+ */
+VKAPI_ATTR void VKAPI_CALL
+MALI_PER_ARCH(CmdDrawRunARMSX2)(VkCommandBuffer commandBuffer, const struct mali_draw_run *run)
+{
+   VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   if (!run || run->size != sizeof(*run) || run->abi != MALI_DRAW_RUN_ABI) {
+      vk_logw(VK_LOG_OBJS(cmd), "malisx2: vkCmdDrawRunARMSX2: a run of another size or abi");
+      return;
+   }
+   if (!run->group_count)
+      return;
+
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, run->layout);
+   VK_FROM_HANDLE(mali_descriptor_set, set0, run->set0);
+   if (layout->set_count < 2 || !layout->set_layouts[0] || !layout->set_layouts[1]) {
+      vk_logw(VK_LOG_OBJS(cmd), "malisx2: vkCmdDrawRunARMSX2: the layout lacks set 0 or set 1");
+      return;
+   }
+   const struct mali_descriptor_set_layout *sl0 =
+      mali_descriptor_set_layout(layout->set_layouts[0]);
+   const struct mali_descriptor_set_layout *sl1 =
+      mali_descriptor_set_layout(layout->set_layouts[1]);
+   /* What a bind of set 0 reads its dynamic buffer count from
+    * (bound_set_layout). */
+   const uint32_t dyn_count = set0 ? set0->layout->dyn_buf_count : sl0->dyn_buf_count;
+   const uint32_t bindings = sl1->binding_count < 32 ? BITFIELD_MASK(sl1->binding_count) : ~0u;
+   /* Bindings whose sampler is part of what a push writes. */
+   uint32_t sampled = 0;
+   for (uint32_t b = 0; b < MIN2(sl1->binding_count, 32); b++) {
+      if (sl1->bindings[b].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+         sampled |= BITFIELD_BIT(b);
+   }
+
+   struct mali_desc_state *st = &cmd->gfx.desc;
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct mali_graphics_pipeline *bound = NULL;
+   struct mali_draw_run_cache run_cache;
+   run_cache.fau_count = 0;
+   d->run = &run_cache;
+   /* What this run last pushed to each binding of set 1. */
+   VkImageView views[32];
+   VkSampler samplers[32];
+   uint32_t pushed = 0;
+
+   for (uint32_t i = 0; i < run->group_count; i++) {
+      const struct mali_draw_run_group *g = &run->groups[i];
+      const struct mali_draw_run_state *s = &run->states[g->state];
+
+      VK_FROM_HANDLE(vk_pipeline, pipeline, s->pipeline);
+      struct mali_graphics_pipeline *p = mali_graphics_pipeline(pipeline);
+      if (p != bound) {
+         MALI_PER_ARCH(cmd_bind_graphics)(cmd, p);
+         bound = p;
+      }
+
+      /* vkCmdSetScissor and vkCmdSetBlendConstants as the runtime has
+       * them: the value, and its set and dirty bits when it changed. */
+      if (!BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS) ||
+          memcmp(&dyn->vp.scissors[0], &g->scissor, sizeof(g->scissor))) {
+         dyn->vp.scissors[0] = g->scissor;
+         BITSET_SET(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS);
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+      }
+      const float bc[4] = {g->blend_constant, g->blend_constant, g->blend_constant,
+                           g->blend_constant};
+      if (!BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
+          memcmp(dyn->cb.blend_constants, bc, sizeof(bc))) {
+         memcpy(dyn->cb.blend_constants, bc, sizeof(bc));
+         BITSET_SET(dyn->set, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+      }
+
+      /* Set 0: a bind of another set goes through vkCmdBindDescriptorSets;
+       * new offsets of the bound one are what that bind does with them
+       * (gfx_note_bind, then the offsets stored). */
+      if (!set0 || st->sets[0] != set0) {
+         MALI_PER_ARCH(CmdBindDescriptorSets)(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                              run->layout, 0, 1, &run->set0, 2, g->dyn_offset);
+      } else {
+         uint32_t changed = 0;
+         for (uint32_t k = 0; k < dyn_count; k++) {
+            const uint32_t off = k < 2 ? g->dyn_offset[k] : 0;
+            if (st->dyn_offsets[0][k] != off) {
+               changed |= BITFIELD_BIT(k);
+               st->dyn_offsets[0][k] = off;
+            }
+         }
+         if (changed) {
+            for (unsigned s = 0; s < 2; s++) {
+               d->dynoff_srt[s][0] |= changed;
+               d->dynoff_fau[s][0] |= changed;
+            }
+            d->dynoff_pending = MALI_GFX_DYNOFF_VS_SRT | MALI_GFX_DYNOFF_FS_SRT |
+                                MALI_GFX_DYNOFF_VS_FAU | MALI_GFX_DYNOFF_FS_FAU;
+         }
+      }
+
+      /* The group's textures are in binding order, one for each bit of
+       * tex_mask. */
+      const struct mali_draw_run_texture *tex = &run->textures[g->tex_first];
+      uint32_t write = 0;
+      unsigned k = 0;
+      u_foreach_bit(b, s->tex_mask) {
+         const uint32_t bit = BITFIELD_BIT(b);
+         if ((bindings & bit) &&
+             (!(pushed & bit) || views[b] != tex[k].view ||
+              ((sampled & bit) && samplers[b] != tex[k].sampler))) {
+            write |= bit;
+            views[b] = tex[k].view;
+            samplers[b] = tex[k].sampler;
+         }
+         k++;
+      }
+      if (write) {
+         VkDescriptorImageInfo info[32];
+         VkWriteDescriptorSet w[32];
+         unsigned n = 0;
+         u_foreach_bit(b, write) {
+            info[n] = (VkDescriptorImageInfo){
+               .sampler = samplers[b],
+               .imageView = views[b],
+               .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            };
+            w[n] = (VkWriteDescriptorSet){
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstBinding = b,
+               .descriptorCount = 1,
+               .descriptorType = sl1->bindings[b].type,
+               .pImageInfo = &info[n],
+            };
+            n++;
+         }
+         d->vs_sets_dirty |= BITFIELD_BIT(1);
+         d->fs_sets_dirty |= BITFIELD_BIT(1);
+         struct push_target t;
+         if (!push_begin(cmd, st, MALI_PUSH_SHADOW_GFX, sl1, 1, &t))
+            break;
+         MALI_PER_ARCH(descriptor_set_write)(t.set, n, w);
+         push_end(&t);
+         pushed |= write;
+      }
+
+      MALI_PER_ARCH(CmdDrawIndexed)(commandBuffer, g->index_count, 1, g->first_index,
+                                    g->vertex_offset, 0);
+   }
+   d->run = NULL;
+}
+#endif

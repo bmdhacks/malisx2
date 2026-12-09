@@ -425,6 +425,22 @@ mali_GetDeviceProcAddr(VkDevice _device, const char *pName)
          container_of(device->physical, struct mali_physical_device, vk);
       return pdev->arch == 7 ? (PFN_vkVoidFunction)mali_v7_CmdSetDepthCullBelowMALISX2 : NULL;
    }
+   if (device && pName && !strcmp(pName, "vkCmdDrawRunARMSX2")) {
+      const struct mali_physical_device *pdev =
+         container_of(device->physical, struct mali_physical_device, vk);
+      switch (pdev->arch) {
+      case 9:
+         return (PFN_vkVoidFunction)mali_v9_CmdDrawRunARMSX2;
+      case 10:
+         return (PFN_vkVoidFunction)mali_v10_CmdDrawRunARMSX2;
+      case 11:
+         return (PFN_vkVoidFunction)mali_v11_CmdDrawRunARMSX2;
+      case 12:
+         return (PFN_vkVoidFunction)mali_v12_CmdDrawRunARMSX2;
+      default:
+         return NULL;
+      }
+   }
    return vk_device_get_proc_addr(device, pName);
 }
 

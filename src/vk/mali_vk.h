@@ -696,6 +696,81 @@ VKAPI_ATTR void VKAPI_CALL mali_v7_CmdSetDepthCullBelowMALISX2(VkCommandBuffer c
                                                               VkBool32 enable, float depth);
 
 /*
+ * vkCmdDrawRunARMSX2, from vkGetDeviceProcAddr on v9 and later (the same
+ * command and structures as ARMSX2's Turnip): a run of indexed draws in
+ * one call. Defined as exactly the effect of these ordinary calls, for
+ * each group g in order (the "expansion"):
+ *
+ *    vkCmdBindPipeline(states[g.state].pipeline)
+ *    vkCmdSetScissor(0, 1, &g.scissor)
+ *    vkCmdSetBlendConstants({g.blend_constant x 4})
+ *    vkCmdBindDescriptorSets(set 0 = run.set0, offsets g.dyn_offset[0..1])
+ *    vkCmdPushDescriptorSet(set 1, the bindings in states[g.state].tex_mask,
+ *                           from textures[g.tex_first...] in binding order)
+ *    vkCmdDrawIndexed(g.index_count, 1, g.first_index, g.vertex_offset, 0)
+ *
+ * with run.layout for every bind and push, line width 1, and the viewport,
+ * vertex buffers and index buffer as last set with the ordinary calls. Set
+ * 0 has at most two dynamic buffers. Set 1 is a push descriptor set; a
+ * texture is written as the set layout's binding type says (a combined
+ * image sampler takes its sampler, an input attachment is in the GENERAL
+ * layout), and a binding outside tex_mask is not written and must not be
+ * read. After the call the ordinary state is the expansion's, except that
+ * set 1 is not known: the application pushes the bindings it needs again
+ * before its next ordinary draw. A run whose size or abi is not this one
+ * records nothing.
+ *
+ * Not on v7: its indexed draws take the index range of
+ * vkCmdSetIndexRangeMALISX2, which a group does not carry.
+ */
+struct mali_draw_run_state {
+   VkPipeline pipeline;
+   uint32_t tex_mask; /* the set-1 bindings the pipeline's shaders read */
+   uint32_t reserved;
+};
+
+struct mali_draw_run_texture {
+   VkImageView view;
+   VkSampler sampler; /* only read for a combined image sampler binding */
+};
+
+struct mali_draw_run_group {
+   uint32_t state;
+   uint32_t tex_first;
+   uint32_t first_index;
+   uint32_t index_count;
+   int32_t vertex_offset;
+   uint32_t dyn_offset[2];
+   float blend_constant;
+   VkRect2D scissor;
+};
+
+#define MALI_DRAW_RUN_ABI 1
+
+struct mali_draw_run {
+   uint32_t size; /* sizeof(struct mali_draw_run) */
+   uint32_t abi;  /* MALI_DRAW_RUN_ABI */
+   uint32_t group_count;
+   uint32_t reserved;
+   VkPipelineLayout layout;
+   VkDescriptorSet set0;
+   const struct mali_draw_run_state *states;
+   const struct mali_draw_run_group *groups;
+   const struct mali_draw_run_texture *textures;
+};
+
+typedef void(VKAPI_PTR *PFN_vkCmdDrawRunARMSX2)(VkCommandBuffer commandBuffer,
+                                               const struct mali_draw_run *run);
+VKAPI_ATTR void VKAPI_CALL mali_v9_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
+                                                    const struct mali_draw_run *run);
+VKAPI_ATTR void VKAPI_CALL mali_v10_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
+                                                     const struct mali_draw_run *run);
+VKAPI_ATTR void VKAPI_CALL mali_v11_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
+                                                     const struct mali_draw_run *run);
+VKAPI_ATTR void VKAPI_CALL mali_v12_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
+                                                     const struct mali_draw_run *run);
+
+/*
  * malisx2's own device extension on v7, in place of
  * VK_EXT_descriptor_indexing (whose required features and 500000
  * update-after-bind limits v7's 16-bit descriptor tables cannot meet). v9

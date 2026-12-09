@@ -455,6 +455,11 @@ struct mali_gfx_draw_state {
    /* The pipeline's words repacked with this command buffer's dynamic
     * state, for pipelines whose baked words depend on it. */
    struct mali_gfx_baked dyn_baked;
+
+   /* Inside vkCmdDrawRunARMSX2, what the run built once for its groups
+    * (struct mali_draw_run_cache, mali_cmd_state.h); NULL otherwise. Last,
+    * so that the fields every draw reads keep their offsets. */
+   struct mali_draw_run_cache *run;
 };
 
 /* ---------------------------------------------------------------------- */

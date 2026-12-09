@@ -480,6 +480,43 @@ mali_compute_tsd(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
 /* ---------------------------------------------------------------------- */
 /* Graphics: FAU (the block itself is mali_cmd_gfx_fau, in mali_cmd_state.c) */
 
+/*
+ * What vkCmdDrawRunARMSX2 builds once for the groups of a run
+ * (gfx.draw.run, on the entry's stack). Nothing a run records changes the
+ * viewport, the pass, the push constants or anything else a FAU block is
+ * built from beyond the blend constants, the draw parameters, the blend
+ * descriptors and the dynamic offsets, so:
+ *
+ *  - each shader's FAU block is built in full once (fau[].words), and a
+ *    group's block is that copy with its sysval words read again from the
+ *    group's sysvals, its own address, its dynamic offsets and the
+ *    shader's immediates written as the full build writes them
+ *    (mali_cmd_state.c cmd_gfx_fau).
+ *
+ * Every block is the one the ordinary build makes, word for word.
+ */
+#define MALI_DRAW_RUN_FAUS 16
+#define MALI_DRAW_RUN_IMMS 32
+
+struct mali_draw_run_fau {
+   const struct mali_shader *s;
+   /* The block's first sysval_count words are sysval words sysval_word[]. */
+   uint32_t sysval_count;
+   uint8_t sysval_word[MALI_FAU_WORD_COUNT];
+   /* The shader's immediates: 32-bit half imm_half[i] (word * 2 + high)
+    * holds imm_value[i]. A shader with more than MALI_DRAW_RUN_IMMS is
+    * built in full every time. */
+   uint32_t imm_count;
+   uint8_t imm_half[MALI_DRAW_RUN_IMMS];
+   uint32_t imm_value[MALI_DRAW_RUN_IMMS];
+   uint64_t words[MALI_FAU_WORD_COUNT];
+};
+
+struct mali_draw_run_cache {
+   uint32_t fau_count;
+   struct mali_draw_run_fau fau[MALI_DRAW_RUN_FAUS];
+};
+
 /* The sysvals every graphics stage of the current draw sees. */
 static inline void
 mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals *sv)

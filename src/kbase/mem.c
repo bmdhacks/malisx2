@@ -326,6 +326,14 @@ alloc_ex(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info, uint64
    return ret;
 }
 
+/* The allocation ioctl this context uses, for log lines. */
+static const char *
+alloc_ioctl_name(const struct mali_kbase *kb)
+{
+   return __atomic_load_n(&kb->csf_no_mem_alloc_ex, __ATOMIC_RELAXED) ? "MEM_ALLOC"
+                                                                       : "MEM_ALLOC_EX";
+}
+
 enum mali_kbase_result
 mali_kbase_alloc(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info,
                  struct mali_kbase_bo *bo)
@@ -385,8 +393,9 @@ mali_kbase_alloc(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info
       ret = alloc_ex(kb, info, va_pages, commit_pages, group0, &a);
       if (ret >= 0 && !__atomic_load_n(&kb->csf_mem_group_ok, __ATOMIC_RELAXED) &&
           !__atomic_exchange_n(&kb->csf_mem_group_0_only, true, __ATOMIC_RELAXED))
-         KB_LOG(kb, "MEM_ALLOC_EX: the kernel has no memory in group %u but has in group 0; "
+         KB_LOG(kb, "%s: the kernel has no memory in group %u but has in group 0; "
                     "using group 0 from now on",
+                alloc_ioctl_name(kb),
                 (unsigned)((flags & KB_MEM_GROUP_ID_MASK) >> KB_MEM_GROUP_ID_SHIFT));
       if (ret >= 0)
          flags = group0;
@@ -395,7 +404,7 @@ mali_kbase_alloc(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info
       __atomic_store_n(&kb->csf_mem_group_ok, true, __ATOMIC_RELAXED);
    }
    if (ret < 0) {
-      KB_LOG(kb, "MEM_ALLOC_EX of %llu pages, flags 0x%llx failed: %s",
+      KB_LOG(kb, "%s of %llu pages, flags 0x%llx failed: %s", alloc_ioctl_name(kb),
              (unsigned long long)va_pages, (unsigned long long)flags,
              strerror((int)-ret));
       return kb_result_from_errno((int)-ret, KB_ERRNO_DEVICE_MEMORY);

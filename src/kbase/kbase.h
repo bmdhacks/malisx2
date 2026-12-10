@@ -294,6 +294,11 @@ struct mali_kbase {
     * allocation goes to group 0. Read and written with relaxed atomics. */
    bool csf_mem_group_ok;
    bool csf_mem_group_0_only;
+   /* Command stream only: the kernel answered MEM_ALLOC_EX with ENOTTY
+    * (MediaTek's UK 1.18 kernels on the Dimensity 8100, MT6895), so
+    * allocations go through the plain MEM_ALLOC. Set by the first
+    * allocation that finds out; read and written with relaxed atomics. */
+   bool csf_no_mem_alloc_ex;
    /* SET_FLAGS succeeded: the kernel context exists. */
    bool context_created;
    /* mali_kbase_abandon was called. */

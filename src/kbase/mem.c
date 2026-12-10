@@ -8,8 +8,10 @@
  * commit. The rules come from the blob's kernel wrappers and the r44p1
  * kernel:
  *
- * - Allocations use MEM_ALLOC_EX; flags are normalized first (the output
- *   bit NEED_MMAP is dropped, GPU_EX implies GPU_RD) and get the memory
+ * - Allocations use MEM_ALLOC_EX (the plain MEM_ALLOC on a kernel without
+ *   it: the job manager, and some MediaTek command-stream kernels); flags
+ *   are normalized first (the output bit NEED_MMAP is dropped, GPU_EX
+ *   implies GPU_RD) and get the memory
  *   group of their class in bits 22..25 (group 0 for every class on the
  *   job manager, and on a kernel that has no memory for the class's
  *   group).
@@ -263,18 +265,65 @@ jm_alloc(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info, uint64
    return r;
 }
 
-/* One MEM_ALLOC_EX of the given flags. */
+/*
+ * The same allocation through the plain MEM_ALLOC (nr 5), for a
+ * command-stream kernel without MEM_ALLOC_EX. MEM_ALLOC has no
+ * fixed_address, so FIXED memory cannot go this way. The result is
+ * written into a's out half, where the caller reads it.
+ */
+static long
+alloc_plain(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info, uint64_t va_pages,
+            uint64_t commit_pages, uint64_t flags, union kb_ioctl_mem_alloc_ex *a)
+{
+   if (info->fixed_address || (flags & (KB_MEM_FIXED | KB_MEM_FIXABLE))) {
+      KB_LOG(kb, "alloc: FIXED/FIXABLE memory needs MEM_ALLOC_EX, which this kernel lacks");
+      return -ENOTTY;
+   }
+   union kb_ioctl_mem_alloc p;
+   memset(&p, 0, sizeof(p));
+   p.in.va_pages = va_pages;
+   p.in.commit_pages = commit_pages;
+   p.in.extension = (flags & KB_MEM_GROW_ON_GPF) ? info->extension_pages : 0;
+   p.in.flags = flags;
+   long ret = kb_ioctl(kb, KB_IOCTL_MEM_ALLOC, &p);
+   memset(a, 0, sizeof(*a));
+   if (ret >= 0) {
+      a->out.flags = p.out.flags;
+      a->out.gpu_va = p.out.gpu_va;
+   }
+   return ret;
+}
+
+/*
+ * One MEM_ALLOC_EX of the given flags. Some MediaTek command-stream
+ * kernels (UK 1.18 on the Dimensity 8100) do not have it and answer
+ * ENOTTY; there the allocation goes through the plain MEM_ALLOC, and so
+ * does every later one.
+ */
 static long
 alloc_ex(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info, uint64_t va_pages,
          uint64_t commit_pages, uint64_t flags, union kb_ioctl_mem_alloc_ex *a)
 {
+   if (__atomic_load_n(&kb->csf_no_mem_alloc_ex, __ATOMIC_RELAXED))
+      return alloc_plain(kb, info, va_pages, commit_pages, flags, a);
+
    memset(a, 0, sizeof(*a));
    a->in.va_pages = va_pages;
    a->in.commit_pages = commit_pages;
    a->in.extension = (flags & KB_MEM_GROW_ON_GPF) ? info->extension_pages : 0;
    a->in.flags = flags;
    a->in.fixed_address = info->fixed_address;
-   return kb_ioctl(kb, KB_IOCTL_MEM_ALLOC_EX, a);
+   long ret = kb_ioctl(kb, KB_IOCTL_MEM_ALLOC_EX, a);
+   if (ret != -ENOTTY)
+      return ret;
+
+   ret = alloc_plain(kb, info, va_pages, commit_pages, flags, a);
+   if (ret != -ENOTTY &&
+       !__atomic_exchange_n(&kb->csf_no_mem_alloc_ex, true, __ATOMIC_RELAXED))
+      KB_LOG(kb, "MEM_ALLOC_EX: the kernel does not have it (UK %u.%u); using MEM_ALLOC "
+                 "from now on",
+             (unsigned)kb->uk_major, (unsigned)kb->uk_minor);
+   return ret;
 }
 
 enum mali_kbase_result

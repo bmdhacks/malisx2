@@ -400,14 +400,21 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
 
    nir_def *fc = nir_load_frag_coord(b);
    nir_def *pos = nir_trim_vector(b, fc, 2);
-   nir_def *xy = nir_f2i32(b, pos);
 #if PAN_ARCH < 9
+   /* The linear-buffer framebuffer of COPY_OUT starts at pixel (0, 0).
+    * Its texture path can use the preloaded unsigned pixel coordinates. */
+   const bool pixel_copy = key->rt_op[0] == MALI_META_FS_COPY_OUT && key->copy_src_tex &&
+                           !key->copy_src_fmt;
+   nir_def *xy = pixel_copy ? nir_u2u32(b, nir_load_pixel_coord(b)) : nir_f2i32(b, pos);
+   if (pixel_copy)
+      BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD);
    /* v7 has no frame argument: the frame shader Draws of layer l carry l in
     * their push constants (panvk_vX_cmd_frame_shaders.c
     * panvk_fb_sysvals.layer_id). */
    nir_def *layer =
       key->layered ? push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, layer)) : NULL;
 #else
+   nir_def *xy = nir_f2i32(b, pos);
    nir_def *layer = key->layered ? nir_load_layer_id(b) : NULL;
 #endif
 
@@ -430,10 +437,13 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
    if (need_area) {
       nir_def *area = push_load(b, 4, 32, offsetof(struct mali_meta_fs_push, area));
       nir_def *x = nir_channel(b, xy, 0), *y = nir_channel(b, xy, 1);
-      inside = nir_iand(b, nir_iand(b, nir_ige(b, x, nir_channel(b, area, 0)),
-                                    nir_ige(b, y, nir_channel(b, area, 1))),
-                        nir_iand(b, nir_ige(b, nir_channel(b, area, 2), x),
-                                 nir_ige(b, nir_channel(b, area, 3), y)));
+      inside = nir_iand(b, nir_ige(b, nir_channel(b, area, 2), x),
+                           nir_ige(b, nir_channel(b, area, 3), y));
+#if PAN_ARCH < 9
+      if (!pixel_copy)
+#endif
+         inside = nir_iand(b, inside, nir_iand(b, nir_ige(b, x, nir_channel(b, area, 0)),
+                                                  nir_ige(b, y, nir_channel(b, area, 1))));
    }
 
    unsigned tex = 0;

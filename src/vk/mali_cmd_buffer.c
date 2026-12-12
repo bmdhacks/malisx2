@@ -266,6 +266,7 @@ init_streams(struct mali_cmd_buffer *cmd)
       cmd->cs[i].lazy_pending = false;
       cmd->cs[i].lazy_frag = false;
       cmd->cs[i].lazy_frag_flush = (struct mali_cache_flush){0};
+      cmd->cs[i].lazy_flush = (struct mali_cache_flush){0};
    }
    /* The queue orders the compute subqueue's work from earlier command
     * buffers before any stream of this one that relies on it
@@ -482,6 +483,7 @@ MALI_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       cc->lazy_pending = false;
       cc->lazy_frag = false;
       cc->lazy_frag_flush = (struct mali_cache_flush){0};
+      cc->lazy_flush = (struct mali_cache_flush){0};
       memset(cc->lazy, 0, sizeof(cc->lazy));
    }
    mali_cmd_frag_flush_pending(cmd);
@@ -623,9 +625,13 @@ collect_deps(struct mali_cmd_buffer *cmd, VkPipelineStageFlags2 src_stages,
          continue;
       const VkPipelineStageFlags2 sq_stages =
          subqueue_stages(i) | VK_PIPELINE_STAGE_2_HOST_BIT;
-      add_memory_dependency(&deps->src[i].flush,
+      struct mali_cache_flush f = {0};
+      add_memory_dependency(&f,
                             vk_filter_src_access_flags2(sq_stages, src_access),
                             vk_filter_dst_access_flags2(sq_stages, dst_access));
+      deps->src[i].flush.l2 |= f.l2;
+      deps->src[i].flush.lsc |= f.lsc;
+      deps->dst[i].flush.others |= f.others;
    }
 }
 
@@ -898,6 +904,10 @@ mali_cmd_compute_flush_waits(struct mali_cmd_buffer *cmd)
       emit_sync_wait(cmd, MALI_SUBQUEUE_COMPUTE, j, c->lazy[j]);
       c->lazy[j] = 0;
    }
+   if (!flush_is_nop(&c->lazy_flush)) {
+      emit_wait_and_flush(&c->b, 0, &c->lazy_flush);
+      c->lazy_flush = (struct mali_cache_flush){0};
+   }
 }
 
 void
@@ -1033,6 +1043,12 @@ mali_cmd_emit_barrier(struct mali_cmd_buffer *cmd, const struct mali_cs_deps *in
          }
          if (need_frag[k])
             lazy_add_frag(ck, &need_frag_flush);
+         if (!flush_is_nop(&deps.dst[k].flush)) {
+            ck->lazy_flush.l2 |= deps.dst[k].flush.l2;
+            ck->lazy_flush.lsc |= deps.dst[k].flush.lsc;
+            ck->lazy_flush.others |= deps.dst[k].flush.others;
+            ck->lazy_pending = true;
+         }
          continue;
       }
       /* The fragment subqueue's own earlier work is behind its drain. */
@@ -1045,6 +1061,15 @@ mali_cmd_emit_barrier(struct mali_cmd_buffer *cmd, const struct mali_cs_deps *in
          if (deps.dst[k].wait_subqueue_mask & BITFIELD_BIT(j))
             v = MAX2(v, cmd->cs[j].relative_sync_point);
          emit_sync_wait(cmd, k, j, v);
+      }
+      if (!flush_is_nop(&deps.dst[k].flush)) {
+         if (k == F) {
+            ck->pending_flush.l2 |= deps.dst[k].flush.l2;
+            ck->pending_flush.lsc |= deps.dst[k].flush.lsc;
+            ck->pending_flush.others |= deps.dst[k].flush.others;
+         } else {
+            emit_wait_and_flush(&ck->b, 0, &deps.dst[k].flush);
+         }
       }
    }
 }

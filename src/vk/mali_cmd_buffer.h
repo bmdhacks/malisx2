@@ -104,9 +104,10 @@ struct mali_cmd_cs {
     * does not exist yet, covering the fragment work recorded before the
     * barrier, with the cache clean lazy_frag_flush. */
    int32_t lazy[MALI_SUBQUEUE_COUNT];
-   bool lazy_pending;   /* any of lazy[] or lazy_frag */
+   bool lazy_pending;   /* any of lazy[], lazy_frag or lazy_flush */
    bool lazy_frag;
    struct mali_cache_flush lazy_frag_flush;
+   struct mali_cache_flush lazy_flush;
 };
 
 struct mali_cmd_buffer {
@@ -319,6 +320,7 @@ struct mali_cs_deps {
    } src[MALI_SUBQUEUE_COUNT];
    struct {
       uint32_t wait_subqueue_mask;
+      struct mali_cache_flush flush;
    } dst[MALI_SUBQUEUE_COUNT];
 };
 

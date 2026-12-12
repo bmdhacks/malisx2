@@ -164,8 +164,8 @@ dispatch_copy(struct mali_cmd_buffer *cmd, const struct copy_surface *src, int s
                      !surface_fits32(dst, dx, dy, w_blocks, h_blocks, layers);
    /* Linear -> u-interleaved at an aligned spot: the 4x4 groups go through
     * the quad copy, the ragged right and bottom edges through this one. */
-   if (bytes <= 4 && src->tile_shift == 0 && dst->tile_shift == 4 && !(dx & 3) && !(dy & 3) &&
-       w_blocks >= 4 && h_blocks >= 4) {
+   if (!getenv("MALISX2_NO_QUAD_COPY") && bytes <= 4 && src->tile_shift == 0 &&
+       dst->tile_shift == 4 && !(dx & 3) && !(dy & 3) && w_blocks >= 4 && h_blocks >= 4) {
       const struct mali_meta_copy_key qk = {
          .kind = MALI_META_COPY_QUAD,
          .elem_log2 = util_logbase2(bytes),

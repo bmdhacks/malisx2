@@ -74,6 +74,9 @@
 static bool
 format_supports_hw_blend(VkFormat format)
 {
+   if (getenv("MALISX2_FORCE_BLEND_SHADER"))
+      return false;
+
    switch (format) {
    case VK_FORMAT_R8_UNORM:
    case VK_FORMAT_R8_SRGB:

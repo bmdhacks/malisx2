@@ -71,6 +71,9 @@ mali_compiler_init(uint64_t gpu_id)
     * pan_shader_compile() uses Mesa's Bifrost backend. Nothing to check. */
    if (arch < 9)
       return MALI_COMPILE_OK;
+   const char *use_kraid = getenv("MALISX2_USE_KRAID");
+   if (!use_kraid || use_kraid[0] != '1')
+      return MALI_COMPILE_OK;
    const mesa_shader_stage stages[] = {
       MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE,
    };

@@ -90,7 +90,29 @@ afbc_mode_on_arch(enum mali_afbc_mode mode, unsigned arch)
 }
 
 static bool
-can_use_afbc(const struct mali_image *image, const enum pipe_format *formats, unsigned arch)
+afbc_mutable_format_list_ok(const struct mali_image *image, const enum pipe_format *formats,
+                            const VkImageCreateInfo *info)
+{
+   if (image->plane_count != 1 || !info)
+      return false;
+   const VkImageFormatListCreateInfo *fmt_list =
+      vk_find_struct_const(info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (!fmt_list || fmt_list->viewFormatCount == 0)
+      return false;
+   const enum pipe_format base_linear = util_format_linear(formats[0]);
+   const enum mali_afbc_mode base_mode = mali_afbc_mode(formats[0]);
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      enum pipe_format pf = vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
+      if (pf == PIPE_FORMAT_NONE || util_format_linear(pf) != base_linear ||
+          mali_afbc_mode(pf) != base_mode)
+         return false;
+   }
+   return true;
+}
+
+static bool
+can_use_afbc(const struct mali_image *image, const enum pipe_format *formats, unsigned arch,
+             const VkImageCreateInfo *info)
 {
    const VkImageUsageFlags usage = image->vk.usage | image->vk.stencil_usage;
    if (!(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -98,14 +120,16 @@ can_use_afbc(const struct mali_image *image, const enum pipe_format *formats, un
       return false;
    if (usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
       return false;
-   if (image->vk.create_flags & (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-                                 VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+   if (image->vk.create_flags & (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
                                  VK_IMAGE_CREATE_ALIAS_BIT |
                                  VK_IMAGE_CREATE_DISJOINT_BIT))
       return false;
+   if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+       !afbc_mutable_format_list_ok(image, formats, info))
+      return false;
    if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.samples != 1 ||
-       image->vk.mip_levels != 1 || image->vk.array_layers != 1)
+       (arch < 10 && (image->vk.mip_levels != 1 || image->vk.array_layers != 1)))
       return false;
    for (unsigned p = 0; p < image->plane_count; p++) {
       const unsigned min = mali_afbc_min_extent(formats[p]);
@@ -211,8 +235,8 @@ choose_modifier(const struct mali_image *image, const enum pipe_format *formats,
     * modifier the display's plane lists) qualifies. */
    if (image->wsi_scanout || image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return DRM_FORMAT_MOD_LINEAR;
-   if (afbc &&
-       (arch == 7 ? v7_can_use_afbc(image, formats, info) : can_use_afbc(image, formats, arch)))
+   if (afbc && !getenv("MALISX2_NO_AFBC") &&
+       (arch == 7 ? v7_can_use_afbc(image, formats, info) : can_use_afbc(image, formats, arch, info)))
       return mali_afbc_can_ytr(formats[0]) ? MALI_MOD_AFBC_YTR : MALI_MOD_AFBC;
    if (image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
        image->vk.image_type == VK_IMAGE_TYPE_1D ||
@@ -240,9 +264,33 @@ choose_modifier(const struct mali_image *image, const enum pipe_format *formats,
  *   transient attachment (lazily allocated memory has no CPU mapping to
  *   initialize the CRC state through).
  */
+static bool
+crc_mutable_format_list_ok(const VkImageCreateInfo *info)
+{
+   if (vk_format_get_plane_count(info->format) != 1)
+      return false;
+   const enum pipe_format base = vk_format_to_pipe_format(info->format);
+   if (base == PIPE_FORMAT_NONE)
+      return false;
+   const VkImageFormatListCreateInfo *fmt_list =
+      vk_find_struct_const(info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (!fmt_list || fmt_list->viewFormatCount == 0)
+      return false;
+   const enum pipe_format base_linear = util_format_linear(base);
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      enum pipe_format pf = vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
+      if (pf == PIPE_FORMAT_NONE || util_format_linear(pf) != base_linear)
+         return false;
+   }
+   return true;
+}
+
 bool
 mali_image_wants_crc(const VkImageCreateInfo *info, uint64_t modifier)
 {
+   if (getenv("MALISX2_NO_CRC"))
+      return false;
+
    /* AFBC targets can carry CRC on v11 (panvk's pan_image_view_can_crc:
     * sparse AFBC whose superblock fits a tile; ours are 16x16 sparse, and a
     * pass only uses CRC with tiles of 16x16 or more). */
@@ -256,8 +304,9 @@ mali_image_wants_crc(const VkImageCreateInfo *info, uint64_t modifier)
                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                        VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)))
       return false;
-   if (info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-                      VK_IMAGE_CREATE_ALIAS_BIT))
+   if (info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_ALIAS_BIT))
+      return false;
+   if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !crc_mutable_format_list_ok(info))
       return false;
    if (external_memory(info))
       return false;
@@ -646,6 +695,11 @@ mali_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
       vk_image_view_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*view));
    if (!view)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const VkImageViewASTCDecodeModeEXT *astc_decode =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_ASTC_DECODE_MODE_EXT);
+   view->astc_narrow = astc_decode &&
+                       astc_decode->decodeMode == VK_FORMAT_R8G8B8A8_UNORM;
 
    VkResult result =
       mali_arch_dispatch(mali_device_physical(dev)->arch, image_view_init_descs, dev, view);

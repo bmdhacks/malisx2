@@ -210,6 +210,7 @@ struct view_src {
    enum mali_texture_dimension dim;
    unsigned first_level, levels;
    unsigned first_layer, layers; /* 3D: first Z slice and slice count */
+   bool astc_narrow;
 };
 
 #if PAN_ARCH < 9
@@ -385,12 +386,14 @@ emit_plane(const struct view_src *src, unsigned level, unsigned layer, void *out
    }
 
    if (desc->layout == UTIL_FORMAT_LAYOUT_ASTC) {
-      /* sRGB decodes to RGBA8; the rest to FP16 ("wide"), there being no
-       * VK_EXT_astc_decode_mode. */
+      /* sRGB and VK_EXT_astc_decode_mode (RGBA8_UNORM) decode narrow to 8-bit;
+       * HDR and default LDR UNORM decode wide to FP16. */
+      const bool is_hdr = util_format_is_astc_hdr(src->format);
       pan_cast_and_pack(out, ASTC_2D_PLANE, cfg) {
          cfg.clump_ordering = ordering;
-         cfg.decode_hdr = util_format_is_astc_hdr(src->format);
-         cfg.decode_wide = desc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB;
+         cfg.decode_hdr = is_hdr;
+         cfg.decode_wide = desc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB &&
+                           (is_hdr || !src->astc_narrow);
          cfg.block_width = astc_dim(desc->block.width);
          cfg.block_height = astc_dim(desc->block.height);
          cfg.size = size & BITFIELD_MASK(32);
@@ -482,9 +485,23 @@ pack_texture(const struct view_src *src, const unsigned char swizzle[4],
    for (unsigned i = 0; i < 4; i++)
       sw |= swizzle[i] << (3 * i);
 
+   uint32_t mali_format = GENX(pan_format_from_pipe_format)(src->format)->hw;
+   const struct util_format_description *fdesc = util_format_description(src->format);
+   if (fdesc->layout == UTIL_FORMAT_LAYOUT_ASTC && src->astc_narrow &&
+       fdesc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB &&
+       !util_format_is_astc_hdr(src->format)) {
+#if PAN_ARCH < 9
+      mali_format = (fdesc->block.depth > 1)
+                       ? MALI_PACK_FMT(ASTC_3D_NARROW, RGBA, L)
+                       : MALI_PACK_FMT(ASTC_2D_NARROW, RGBA, L);
+#else
+      mali_format = MALI_PACK_FMT(RGBA8_UNORM, RGBA, L);
+#endif
+   }
+
    pan_cast_and_pack(out, TEXTURE, cfg) {
       cfg.dimension = src->dim;
-      cfg.format = GENX(pan_format_from_pipe_format)(src->format)->hw;
+      cfg.format = mali_format;
       cfg.width = e.width;
       cfg.height = e.height;
       if (src->dim == MALI_TEXTURE_DIMENSION_3D)
@@ -616,6 +633,7 @@ MALI_PER_ARCH(image_view_init_descs)(struct mali_device *dev, struct mali_image_
       .dim = texture_dim(view->vk.view_type),
       .first_level = view->vk.base_mip_level,
       .levels = view->vk.level_count,
+      .astc_narrow = view->astc_narrow,
    };
 
    /* Depth/stencil views read one plane: depth if the view has the depth

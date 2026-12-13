@@ -39,6 +39,14 @@ struct mali_physical_device;
  * rules (the blob uses 64 bytes with its own layouts). */
 #define MALI_IMAGE_ALIGNMENT 4096
 
+/* Vulkan requires an image resource size limit of at least 2 GiB, even
+ * when a heap cannot supply backing memory for an image that large. */
+static inline VkDeviceSize
+mali_image_resource_limit(VkDeviceSize allocation_limit)
+{
+   return MAX2(allocation_limit, 2ull << 30);
+}
+
 /*
  * The AFBC layouts we use: 16x16 superblocks, sparse (every superblock has
  * a fixed body slot, so the GPU can write any of them in any order), tiled

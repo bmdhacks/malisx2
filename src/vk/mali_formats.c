@@ -289,8 +289,7 @@ image_format_properties(const struct mali_physical_device *pdev,
       .maxMipLevels = MALI_IMAGE_MAX_LEVELS,
       .maxArrayLayers = layers,
       .sampleCounts = samples,
-      /* An image has to fit in one allocation. */
-      .maxResourceSize = pdev->vk.properties.maxMemoryAllocationSize,
+      .maxResourceSize = mali_image_resource_limit(pdev->vk.properties.maxMemoryAllocationSize),
    };
    return VK_SUCCESS;
 }

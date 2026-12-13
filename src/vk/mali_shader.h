@@ -636,7 +636,8 @@ MALI_PER_ARCH_DECL(bool, shader_fs_keeps_dual_source,
 /* The generic lowering that depends only on the shader and the GPU
  * (panvk_preprocess_nir); run on the NIR from vtn before
  * mali_shader_compile. */
-MALI_PER_ARCH_DECL(void, shader_preprocess, (struct mali_device *dev, nir_shader *nir));
+MALI_PER_ARCH_DECL(void, shader_preprocess,
+                   (struct mali_device *dev, nir_shader *nir, bool has_base_workgroup_id));
 
 /*
  * Lower, compile (kraid on v9 and v11, Mesa's Bifrost backend on v7),

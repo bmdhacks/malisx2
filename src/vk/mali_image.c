@@ -51,12 +51,15 @@ external_memory(const VkImageCreateInfo *info)
 /*
  * AFBC (lossless framebuffer compression) for the images whose memory
  * traffic is the GPU's own: colour and depth/stencil attachments. Kept to
- * what ARMSX2 creates (single-sampled 2D, one level, one layer) and to
- * images nothing reads or writes as raw bytes behind the GPU's back:
+ * single-sampled 2D images nothing reads or writes as raw bytes behind the
+ * GPU's back:
  *
  *  - no storage (shader image stores cannot write AFBC), no host transfer;
- *  - no mutable or block-compatible formats and no aliasing: views keep
- *    the plane's compression mode;
+ *  - no block-compatible formats, aliasing or disjoint planes; mutable
+ *    format images only when VK_KHR_image_format_list lists views whose
+ *    linear format and AFBC mode match the plane's;
+ *  - v10 and later may have multiple mip levels and array layers (v7 and
+ *    v9 keep one level and one layer);
  *  - every plane's format has an AFBC mode on this arch (not R32 formats,
  *    for one; v9 has no 16-bit-channel modes);
  *  - large enough for a header tile (panvk's threshold; smaller images
@@ -235,7 +238,7 @@ choose_modifier(const struct mali_image *image, const enum pipe_format *formats,
     * modifier the display's plane lists) qualifies. */
    if (image->wsi_scanout || image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return DRM_FORMAT_MOD_LINEAR;
-   if (afbc && !getenv("MALISX2_NO_AFBC") &&
+   if (afbc &&
        (arch == 7 ? v7_can_use_afbc(image, formats, info) : can_use_afbc(image, formats, arch, info)))
       return mali_afbc_can_ytr(formats[0]) ? MALI_MOD_AFBC_YTR : MALI_MOD_AFBC;
    if (image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
@@ -252,14 +255,14 @@ choose_modifier(const struct mali_image *image, const enum pipe_format *formats,
  * Which images get a CRC table for transaction elimination.
  * panvk_should_checksum's rules, plus the ones our CRC handling needs:
  *
- * - optimal tiling (u-interleaved): a linear image can be written through
- *   a host mapping behind the CRC's back;
+ * - optimal tiling (u-interleaved or AFBC): a linear image can be written
+ *   through a host mapping behind the CRC's back;
  * - a single-sampled, single-layer 2D colour attachment of at most 4 bytes
  *   per pixel (panvk's limit); the CRC covers level 0 only;
  * - nothing that writes it outside render passes and copies: no storage
  *   or host-transfer usage, no depth/stencil usage;
- * - no mutable format (views of another format would write the same
- *   memory with other bits), no aliasing flag, no sparse binding;
+ * - mutable format only when VK_KHR_image_format_list lists views with the
+ *   same linear format (the same raw bytes), and no aliasing/sparse flags;
  * - no external or swapchain memory (other processes write it) and no
  *   transient attachment (lazily allocated memory has no CPU mapping to
  *   initialize the CRC state through).
@@ -288,9 +291,6 @@ crc_mutable_format_list_ok(const VkImageCreateInfo *info)
 bool
 mali_image_wants_crc(const VkImageCreateInfo *info, uint64_t modifier)
 {
-   if (getenv("MALISX2_NO_CRC"))
-      return false;
-
    /* AFBC targets can carry CRC on v11 (panvk's pan_image_view_can_crc:
     * sparse AFBC whose superblock fits a tile; ours are 16x16 sparse, and a
     * pass only uses CRC with tiles of 16x16 or more). */

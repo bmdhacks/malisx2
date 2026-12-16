@@ -1301,12 +1301,6 @@ device_extensions_for_arch(uint32_t arch)
    /* ARMSX2 asks for the EXT name; both share the feature structure. */
    ext.EXT_robustness2 = null_descriptor_for_arch(arch);
    ext.KHR_robustness2 = null_descriptor_for_arch(arch);
-   if (getenv("MALISX2_MIN_FEATURES")) {
-      ext.EXT_vertex_input_dynamic_state = false;
-      ext.EXT_vertex_attribute_divisor = false;
-      ext.EXT_robustness2 = false;
-      ext.KHR_robustness2 = false;
-   }
    return ext;
 }
 
@@ -1460,9 +1454,9 @@ get_features(struct vk_features *f, uint32_t arch)
        * shaders' build and arch condition. */
       .tessellationShader = MALI_WITH_POLY && csf_ext_for_arch(arch),
       .sampleRateShading = true,
-      .dualSrcBlend = !getenv("MALISX2_MIN_FEATURES") && dual_src_blend_for_arch(arch),
+      .dualSrcBlend = dual_src_blend_for_arch(arch),
       /* Logic ops run in the blend shader (logic_op_for_arch). */
-      .logicOp = !getenv("MALISX2_MIN_FEATURES") && logic_op_for_arch(arch),
+      .logicOp = logic_op_for_arch(arch),
       .multiDrawIndirect = draw_indirect_for_arch(arch),
       .drawIndirectFirstInstance = draw_indirect_for_arch(arch),
       /* Vulkan 1.2's name for VK_KHR_draw_indirect_count. */
@@ -1610,14 +1604,14 @@ get_features(struct vk_features *f, uint32_t arch)
       .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = false,
       .extendedDynamicState2PatchControlPoints = false,
-      .vertexInputDynamicState = !getenv("MALISX2_MIN_FEATURES"),
+      .vertexInputDynamicState = true,
 
       /* VK_KHR_dynamic_rendering_local_read (the table above). */
       .dynamicRenderingLocalRead = true,
 
       /* VK_EXT_vertex_attribute_divisor. Divisor 0 reads the first element
        * for every instance. */
-      .vertexAttributeInstanceRateDivisor = !getenv("MALISX2_MIN_FEATURES"),
+      .vertexAttributeInstanceRateDivisor = true,
       .vertexAttributeInstanceRateZeroDivisor = true,
 
       /* VK_KHR_maintenance4 (the extension table). */
@@ -1706,7 +1700,7 @@ get_features(struct vk_features *f, uint32_t arch)
    }
    f->nonSeamlessCubeMap = non_seamless_cube_for_arch(arch);
    f->samplerMirrorClampToEdge = mirror_clamp_for_arch(arch);
-   f->nullDescriptor = !getenv("MALISX2_MIN_FEATURES") && null_descriptor_for_arch(arch);
+   f->nullDescriptor = null_descriptor_for_arch(arch);
    if (csf_ext_for_arch(arch)) {
       /* gl_ViewportIndex and gl_Layer from the vertex shader, which
        * VK_EXT_shader_viewport_index_layer already offers there; Vulkan 1.2
@@ -2181,7 +2175,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->nonStrictWideLinesUseParallelogram = false;
    }
 
-   props->graphicsPipelineLibraryFastLinking = true;
+   props->graphicsPipelineLibraryFastLinking = false;
    props->graphicsPipelineLibraryIndependentInterpolationDecoration = true;
 
    /* VK_EXT_pipeline_robustness: what a pipeline gets without robustness.

@@ -550,6 +550,18 @@ mali_wsi_image_bind_native_handle(struct mali_device *dev, struct mali_image *im
       stride_px = (int)derived;
    }
 
+   /* gralloc_layout lays the image out as rows. A display controller that
+    * takes them for AFBC headers reads unmapped memory, which a Pixel's kernel
+    * answers with a panic, so such a buffer must not get as far as a present.
+    * The row stride agrees with the loader's if the handle was read right. */
+   struct mali_ahb_layout l;
+   mali_ahb_handle_layout(&(struct mali_ahb_desc){.handle = handle}, 0, &l);
+   if (l.name && l.compressed &&
+       l.row_stride == (uint64_t)stride_px * util_format_get_blocksize(image->planes[0].format))
+      return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "gralloc allocated a compressed swapchain buffer (%s, modifiers 0x%x); "
+                       "only linear ones can be presented", l.name, l.modifiers);
+
    return mali_wsi_image_bind_gralloc_fds(dev, image, handle + 3, (unsigned)handle[1],
                                           (uint32_t)stride_px, alloc);
 }
@@ -623,7 +635,8 @@ mali_ahb_format(VkFormat format)
  *
  *  - the internal format word: the format in the low bits, the modifier
  *    bits (AFBC and its options) from bit 16 up, 0 above for a linear
- *    buffer;
+ *    buffer. Google's is 64 bits wide with the modifiers in the high half,
+ *    which is an int of its own here;
  *  - plane 0's byte stride, which gralloc keeps even when it reports a
  *    stride of 0 (MediaTek's for R8 without CPU usage).
  */
@@ -631,6 +644,7 @@ static const struct {
    const char *name;
    int fds, ints;            /* ints: the smallest count; more may follow */
    int magic, format, byte_stride;
+   uint32_t modifiers;       /* the modifier bits of the format int */
    int size;                 /* the whole buffer's bytes, all layers */
    int fd;                   /* which fd is the buffer's dma-buf */
    /* The modifier bits of gralloc's AFBC that is MALI_MOD_AFBC's layout,
@@ -647,13 +661,17 @@ static const struct {
    /* RG 476H, Unisoc T820, Android 13: dma-buf, metadata memfd. Its AFBC
     * (0x90000, 0x10000) has headers in rows, padded to 1 KiB: not
     * MALI_MOD_AFBC's. */
-   {"Arm gralloc (Unisoc)", 2, 51, 0, 11, 17, 28, 0, 0},
+   {"Arm gralloc (Unisoc)", 2, 51, 0, 11, 17, 0xffff0000, 28, 0, 0},
    /* RG 477V, MediaTek MT6897, Android 14: MediaTek's gralloc_extra inode,
     * dma-buf, metadata memfd; 18 ints of MediaTek's before Arm's part. */
-   {"Arm gralloc (MediaTek)", 3, 60, 18, 30, 34, 8, 1, 0xc410000},
+   {"Arm gralloc (MediaTek)", 3, 60, 18, 30, 34, 0xffff0000, 8, 1, 0xc410000},
    /* RG Vita Pro, RK3576 (struct arm_gralloc_handle above): the format
     * word's modifiers at 0x48, plane 0's byte stride at 0x50, size at 0x7c. */
-   {"Arm gralloc (Rockchip)", 2, ARM_GRALLOC_NUM_INTS, 0, 13, 15, 26, 0, 0},
+   {"Arm gralloc (Rockchip)", 2, ARM_GRALLOC_NUM_INTS, 0, 13, 15, 0xffff0000, 26, 0, 0},
+   /* Pixel 8a, 9, 9a and 9 Pro XL (Tensor G3 and G4), Android 15 to 17:
+    * dma-buf, metadata dma-buf. Its AFBC (0x201) has headers in rows. A
+    * linear buffer is bigger than its rows: 16 row alignment and a page. */
+   {"Arm gralloc (Google)", 2, 77, 2, 16, 23, 0xffffffff, 63, 0, 0},
 };
 
 void
@@ -675,7 +693,7 @@ mali_ahb_handle_layout(const struct mali_ahb_desc *d, uint64_t wanted,
        * that matches wins, the longer handle first. */
       out->name = arm_layouts[i].name;
       out->fd = fds[arm_layouts[i].fd];
-      out->modifiers = (uint32_t)ints[arm_layouts[i].format] & 0xffff0000u;
+      out->modifiers = (uint32_t)ints[arm_layouts[i].format] & arm_layouts[i].modifiers;
       out->compressed = out->modifiers != 0;
       out->afbc = out->compressed && out->modifiers == arm_layouts[i].afbc;
       out->row_stride = (uint32_t)ints[arm_layouts[i].byte_stride];

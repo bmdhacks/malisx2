@@ -647,6 +647,11 @@ mali_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
    if (!view)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   const VkImageViewASTCDecodeModeEXT *astc_decode =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_ASTC_DECODE_MODE_EXT);
+   view->astc_narrow = astc_decode &&
+                       astc_decode->decodeMode == VK_FORMAT_R8G8B8A8_UNORM;
+
    VkResult result =
       mali_arch_dispatch(mali_device_physical(dev)->arch, image_view_init_descs, dev, view);
    if (result != VK_SUCCESS) {

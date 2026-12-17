@@ -626,6 +626,7 @@ static const struct vk_device_extension_table mali_device_extensions = {
     * EXTERNALLY_SYNCHRONIZED (no lock). */
    .EXT_pipeline_creation_feedback = true,
    .EXT_pipeline_creation_cache_control = true,
+   .EXT_astc_decode_mode = true,
 
    /* Vulkan 1.3 extensions that need nothing more, on every arch: every
     * back half implements the second copy, blit and buffer/image copy
@@ -1616,6 +1617,9 @@ get_features(struct vk_features *f, uint32_t arch)
 
       /* VK_EXT_pipeline_creation_cache_control (the extension table). */
       .pipelineCreationCacheControl = true,
+
+      /* VK_EXT_astc_decode_mode. */
+      .decodeModeSharedExponent = false,
 
       /* VK_EXT_texel_buffer_alignment (the extension table). */
       .texelBufferAlignment = true,

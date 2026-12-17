@@ -250,6 +250,7 @@ struct mali_image_view {
    uint32_t tex[8];
    uint32_t storage_tex[8];
    bool has_tex, has_storage_tex;
+   bool astc_narrow;
    struct mali_bo_ref plane_descs;
 };
 

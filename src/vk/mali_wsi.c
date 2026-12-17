@@ -79,19 +79,12 @@ mali_wsi_no_afbc_usage(const char *property_value, bool *fallback)
    return value ? value : MALI_GRALLOC_USAGE_CPU_READ_RARELY;
 }
 
-uint64_t
-mali_wsi_arch_no_afbc_usage(unsigned arch, const char *property_value)
-{
-   bool fallback;
-   const uint64_t bits = mali_wsi_no_afbc_usage(property_value, &fallback);
-   return fallback && (arch == 11 || arch == 12) ? 0x0200000000000000ull : bits;
-}
-
 #ifndef VK_USE_PLATFORM_ANDROID_KHR
 uint64_t
-mali_wsi_swapchain_no_afbc(unsigned arch)
+mali_wsi_swapchain_no_afbc(void)
 {
-   return mali_wsi_arch_no_afbc_usage(arch, NULL);
+   bool fallback;
+   return mali_wsi_no_afbc_usage(NULL, &fallback);
 }
 #endif
 
@@ -155,7 +148,7 @@ mali_wsi_ahb_usage(struct mali_physical_device *pdev, const VkPhysicalDeviceImag
 
    uint64_t consumer, producer;
    VkResult result = mali_wsi_gralloc_usage(pdev, info->format, info->usage,
-                                            mali_wsi_swapchain_no_afbc(pdev->arch), &consumer,
+                                            mali_wsi_swapchain_no_afbc(), &consumer,
                                             &producer);
    if (result != VK_SUCCESS)
       return result;

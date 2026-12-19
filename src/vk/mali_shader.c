@@ -1045,7 +1045,8 @@ MALI_PER_ARCH(shader_spirv_options)(const struct vk_pipeline_robustness_state *r
 }
 
 void
-MALI_PER_ARCH(shader_preprocess)(struct mali_device *dev, nir_shader *nir)
+MALI_PER_ARCH(shader_preprocess)(struct mali_device *dev, nir_shader *nir,
+                                 bool has_base_workgroup_id)
 {
    const struct mali_physical_device *pdev = mali_device_physical(dev);
 
@@ -1067,7 +1068,7 @@ MALI_PER_ARCH(shader_preprocess)(struct mali_device *dev, nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_system_values);
 
    nir_lower_compute_system_values_options cs_opts = {
-      .has_base_workgroup_id = true,
+      .has_base_workgroup_id = has_base_workgroup_id,
       .shuffle_local_ids_for_quad_derivatives = true,
    };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_opts);

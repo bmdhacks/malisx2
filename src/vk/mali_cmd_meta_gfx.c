@@ -664,7 +664,7 @@ MALI_PER_ARCH(meta_fs_get)(struct mali_cmd_buffer *cmd, const struct mali_meta_f
    }
    if (mg && !s && mg->count < mg->cap) {
       nir_shader *nir = build_fs(dev, key);
-      MALI_PER_ARCH(shader_preprocess)(dev, nir);
+      MALI_PER_ARCH(shader_preprocess)(dev, nir, true);
 
       const struct vk_pipeline_robustness_state rs = {
          .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
@@ -1423,7 +1423,7 @@ MALI_PER_ARCH(meta_copy_shader)(struct mali_cmd_buffer *cmd, const struct mali_m
       s = mg->copy[key->wide != 0][key->kind][slot];
       if (!s) {
          nir_shader *nir = MALI_PER_ARCH(meta_copy_nir)(dev, key);
-         MALI_PER_ARCH(shader_preprocess)(dev, nir);
+         MALI_PER_ARCH(shader_preprocess)(dev, nir, true);
          const struct vk_pipeline_robustness_state rs = {
             .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
             .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,

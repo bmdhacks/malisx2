@@ -475,7 +475,11 @@ stage_to_nir(struct mali_device *dev, VkPipelineCreateFlags2KHR flags, struct st
                        "the %s stage's SPIR-V was rejected by the SPIR-V front end",
                        mesa_shader_stage_name(stage));
 
-   MALI_PER_ARCH(shader_preprocess)(dev, st->nir);
+   /* Nonzero bases require VK_PIPELINE_CREATE_DISPATCH_BASE_BIT. Folding
+    * the base to zero lets Bifrost use the hardware IDs directly. */
+   const bool has_base_workgroup_id = PAN_ARCH != 7 || stage != MESA_SHADER_COMPUTE ||
+                                     (flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR);
+   MALI_PER_ARCH(shader_preprocess)(dev, st->nir, has_base_workgroup_id);
    return VK_SUCCESS;
 }
 
@@ -1149,7 +1153,7 @@ clip_fs_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_FRAGMENT),
       CLIP_FS_NAME);
-   MALI_PER_ARCH(shader_preprocess)(dev, b.shader);
+   MALI_PER_ARCH(shader_preprocess)(dev, b.shader, true);
 
    /* The shader reads no buffer or image. */
    const struct vk_pipeline_robustness_state rs = {
@@ -1952,6 +1956,8 @@ create_compute_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    _mesa_blake3_init(&h);
    _mesa_blake3_update(&h, "cs", 2);
    _mesa_blake3_update(&h, cs.stage_hash, sizeof(cs.stage_hash));
+   if (PAN_ARCH == 7 && !(flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR))
+      _mesa_blake3_update(&h, "zero-base", sizeof("zero-base") - 1);
    hash_layout(&h, layout);
    _mesa_blake3_final(&h, cs.key);
 

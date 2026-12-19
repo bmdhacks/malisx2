@@ -230,8 +230,12 @@ mali_compute_fau(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
    sv.common.push_uniforms = p.gpu;
 #if PAN_ARCH < 9
    sv.common.constant_data = cs->v7.data_mem.gpu_va;
-   if (t)
+   if (t) {
       mali_v7_desc_sysvals(t, cs, sv.v7_desc.sets);
+      if (cs->v7.static_ssbo_count)
+         memcpy(sv.v7_desc.static_ssbos, t->static_ssbos,
+                cs->v7.static_ssbo_count * sizeof(t->static_ssbos[0]));
+   }
 #endif
 
    uint64_t pc[MALI_MAX_PUSH_CONST_FAUS];

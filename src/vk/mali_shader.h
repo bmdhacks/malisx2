@@ -186,6 +186,8 @@ static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==
 #define MALI_SHADER_V7 0
 #endif
 
+#define MALI_V7_STATIC_SSBO_COUNT 2
+
 struct mali_compute_sysvals {
    struct {
       uint32_t x, y, z;
@@ -203,6 +205,7 @@ struct mali_compute_sysvals {
     * dispatch's dynamic storage buffer table (mali_jm_desc_v7.c). */
    struct {
       mali_aligned_u64 sets[MALI_MAX_SETS + 1];
+      uint32_t static_ssbos[MALI_V7_STATIC_SSBO_COUNT][4];
    } v7_desc;
 #endif
 } __attribute__((aligned(8)));
@@ -211,6 +214,10 @@ struct mali_compute_sysvals {
    (MAX2(sizeof(struct mali_graphics_sysvals),                                 \
          sizeof(struct mali_compute_sysvals)) / MALI_FAU_WORD_SIZE)
 #define MALI_MAX_PUSH_CONST_FAUS (MALI_MAX_PUSH_CONSTANTS_SIZE / MALI_FAU_WORD_SIZE)
+
+static_assert(sizeof(struct mali_compute_sysvals) + MALI_MAX_PUSH_CONSTANTS_SIZE <=
+              MALI_FAU_WORD_COUNT * MALI_FAU_WORD_SIZE,
+              "compute system values and API push constants fit in FAU");
 
 /*
  * FAU word `w` of a sysval block (zero past its end). The blocks are
@@ -415,6 +422,8 @@ struct mali_v7_shader_desc {
    /* The sets the map copies from, one bit each. A direct set nothing is
     * copied from is not among them. */
    uint32_t copy_set_mask;
+   uint32_t static_ssbo_count;
+   uint32_t static_ssbo_map[MALI_V7_STATIC_SSBO_COUNT];
    /* The direct set (mali_nir_lower_descriptors_v7.c): every texture and
     * sampler of the stage comes from this set, laid out for update after
     * bind, by its slot in it. The stage's Texture and Sampler tables are
@@ -690,7 +699,8 @@ bool mali_nir_lower_descriptors_v7(nir_shader *nir,
                                    nir_address_format ssbo_addr_format,
                                    const struct vk_pipeline_layout *layout,
                                    struct mali_shader_desc_info *desc_info,
-                                   struct mali_v7_shader_desc *v7);
+                                   struct mali_v7_shader_desc *v7,
+                                   bool snapshot_ssbos);
 /* v7 (mali_nir_lower_bounded_loads.c): load_global_bounded, which
  * nir_lower_explicit_io emits for a robust storage buffer load in a shader
  * whose options have has_load_global_bounded, as a load whose offset is

@@ -60,6 +60,7 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "panfrost/compiler/bifrost/bifrost_compile.h"
 #include "panfrost/compiler/pan_nir.h"
+#include "panfrost/lib/pan_props.h"
 #if MALI_WITH_POLY && PAN_ARCH >= 10
 #include "poly/cl/libpoly.h"
 #endif
@@ -1386,8 +1387,10 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
    NIR_PASS(_, nir, pan_nir_lower_image_ms);
 
    /* Per-type descriptor tables (mali_shader.h). */
+   const struct pan_model *model = mali_device_physical(dev)->model;
+   const bool snapshot_ssbos = model && model->gpu_prod_id == PAN_PROD_ID(7, 0, 3);
    if (!mali_nir_lower_descriptors_v7(nir, rs, ssbo_addr_format(rs), info->layout, &s->desc,
-                                      &s->v7))
+                                      &s->v7, snapshot_ssbos))
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 #else
    mali_nir_lower_descriptors(nir, rs, info->layout, &s->desc);
@@ -4333,6 +4336,8 @@ shader_serialize(struct vk_pipeline_cache_object *object, struct blob *blob)
    blob_write_uint32(blob, s->v7.direct_slots);
    blob_write_uint32(blob, s->v7.direct_sampler_base);
    blob_write_uint32(blob, s->v7.copy_set_mask);
+   blob_write_uint32(blob, s->v7.static_ssbo_count);
+   blob_write_bytes(blob, s->v7.static_ssbo_map, sizeof(s->v7.static_ssbo_map));
    blob_write_uint32(blob, s->v7.map_count);
    blob_write_bytes(blob, s->v7.map, s->v7.map_count * sizeof(uint32_t));
    blob_write_uint32(blob, s->v7.data_size);
@@ -4408,6 +4413,10 @@ shader_deserialize(struct vk_pipeline_cache *cache, const void *key_data,
    s->v7.direct_slots = blob_read_uint32(blob);
    s->v7.direct_sampler_base = blob_read_uint32(blob);
    s->v7.copy_set_mask = blob_read_uint32(blob);
+   s->v7.static_ssbo_count = blob_read_uint32(blob);
+   blob_copy_bytes(blob, s->v7.static_ssbo_map, sizeof(s->v7.static_ssbo_map));
+   if (s->v7.static_ssbo_count > ARRAY_SIZE(s->v7.static_ssbo_map))
+      goto fail;
    s->v7.map_count = blob_read_uint32(blob);
    const void *map = blob_read_bytes(blob, s->v7.map_count * sizeof(uint32_t));
    s->v7.data_size = blob_read_uint32(blob);

@@ -2328,6 +2328,108 @@ v7_vec4_load_align(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 #endif
 
+#if PAN_ARCH == 7
+static bool
+v7_is_fragment_idiv(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   return alu->op == nir_op_idiv && alu->def.bit_size == 32 &&
+          !nir_src_is_const(alu->src[1].src);
+}
+
+/* Recognize a scaled integer window coordinate after nir_lower_wpos_center.
+ * With sample shading off, (float(pixel_xy) + 0.5) truncated to int is
+ * exactly pixel_xy. Bifrost's pixel coordinate is unsigned 16-bit. */
+static nir_def *
+v7_scaled_pixel_coordinate(nir_builder *b, nir_scalar s)
+{
+   unsigned shift = 0;
+   if (nir_def_instr(s.def)->type == nir_instr_type_alu && nir_scalar_alu_op(s) == nir_op_ishl) {
+      const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(amount) || nir_scalar_as_uint(amount) > 6)
+         return NULL;
+      shift = nir_scalar_as_uint(amount);
+      s = nir_scalar_chase_alu_src(s, 0);
+   }
+   if (nir_def_instr(s.def)->type != nir_instr_type_alu || nir_scalar_alu_op(s) != nir_op_f2i32)
+      return NULL;
+   s = nir_scalar_chase_alu_src(s, 0);
+   if (nir_def_instr(s.def)->type != nir_instr_type_alu || nir_scalar_alu_op(s) != nir_op_fadd)
+      return NULL;
+
+   nir_scalar xy = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar center = nir_scalar_chase_alu_src(s, 1);
+   if (nir_def_instr(xy.def)->type == nir_instr_type_intrinsic &&
+       nir_scalar_intrinsic_op(xy) == nir_intrinsic_load_sample_pos_or_center) {
+      nir_scalar tmp = xy;
+      xy = center;
+      center = tmp;
+   }
+   if (xy.comp >= 2 || xy.comp != center.comp ||
+       nir_def_instr(xy.def)->type != nir_instr_type_intrinsic ||
+       nir_scalar_intrinsic_op(xy) != nir_intrinsic_load_frag_coord ||
+       nir_def_instr(center.def)->type != nir_instr_type_intrinsic ||
+       nir_scalar_intrinsic_op(center) != nir_intrinsic_load_sample_pos_or_center)
+      return NULL;
+
+   BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD);
+   return nir_ishl_imm(b, nir_u2u32(b, nir_channel(b, nir_load_pixel_coord(b), xy.comp)), shift);
+}
+
+static nir_def *
+v7_lower_fragment_idiv(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   b->cursor = nir_before_instr(instr);
+   nir_def *numer = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *denom = nir_ssa_for_alu_src(b, alu, 1);
+   if (numer->num_components == 1 && !b->shader->info.fs.uses_sample_shading) {
+      nir_def *pixel = v7_scaled_pixel_coordinate(b, nir_scalar_resolved(numer, 0));
+      if (pixel) {
+         /* n < 2^22 and, for d >= 2, n/d < 2^21. The FP32 product of
+          * exact n and the reciprocal (within 2.5 ULP) is within 1.0
+          * of n/d. An integer remainder corrects either direction. */
+         b->fp_math_ctrl |= nir_fp_exact;
+         nir_def *d = nir_iabs(b, denom);
+         nir_def *rcp = nir_frcp(b, nir_u2f32(b, d));
+         nir_def *q = nir_f2u32(b, nir_fmul(b, nir_u2f32(b, pixel), rcp));
+         nir_def *r = nir_isub(b, pixel, nir_imul(b, q, d));
+         nir_def *adjust = nir_bcsel(b, nir_ilt_imm(b, r, 0), nir_imm_int(b, -1),
+                                      nir_b2i32(b, nir_uge(b, r, d)));
+         q = nir_bcsel(b, nir_ieq_imm(b, d, 1), pixel, nir_iadd(b, q, adjust));
+         return nir_bcsel(b, nir_ilt_imm(b, denom, 0), nir_ineg(b, q), q);
+      }
+   }
+   nir_def *n = nir_iabs(b, numer);
+   nir_def *d = nir_iabs(b, denom);
+
+   nir_if *bounded = nir_push_if(b, nir_ball(b, nir_ult_imm(b, n, 1u << 19)));
+   bounded->control = nir_selection_control_dont_flatten;
+   /* Small magnitudes, such as pixel coordinates, need only one integer
+    * correction. Bias the positive FP32 reciprocal down by 8 ULP to cover
+    * reciprocal and multiplication rounding. Below 2^19, the combined
+    * error is less than one in the quotient. If d > n, either d converts
+    * exactly or it is already much larger than n. */
+   b->fp_math_ctrl |= nir_fp_exact;
+   nir_def *rcp = nir_iadd_imm(b, nir_frcp(b, nir_u2f32(b, d)), -8);
+   nir_def *q = nir_f2u32(b, nir_fmul(b, nir_u2f32(b, n), rcp));
+   nir_def *r = nir_isub(b, n, nir_imul(b, q, d));
+   q = nir_iadd(b, q, nir_b2i32(b, nir_uge(b, r, d)));
+   nir_def *fast = nir_bcsel(b, nir_ilt_imm(b, nir_ixor(b, numer, denom), 0),
+                            nir_ineg(b, q), q);
+
+   nir_push_else(b, bounded);
+   /* Move the original division so the lowering iterator skips it. */
+   nir_instr_move(b->cursor, instr);
+   b->cursor = nir_after_instr(instr);
+   nir_pop_if(b, bounded);
+   return nir_if_phi(b, fast, &alu->def);
+}
+#endif
+
 static VkResult
 compile_nir(struct mali_device *dev, nir_shader *nir,
             const struct pan_compile_inputs *compile_inputs,
@@ -2346,6 +2448,11 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
             nir_metadata_control_flow, NULL);
 #if PAN_ARCH < 9
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, v7_vec4_load_align, nir_metadata_all, NULL);
+#endif
+#if PAN_ARCH == 7
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_lower_instructions,
+               v7_is_fragment_idiv, v7_lower_fragment_idiv, NULL);
 #endif
    pan_postprocess_nir(nir, &inputs, &s->info);
 

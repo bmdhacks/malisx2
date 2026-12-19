@@ -60,7 +60,6 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "panfrost/compiler/bifrost/bifrost_compile.h"
 #include "panfrost/compiler/pan_nir.h"
-#include "panfrost/lib/pan_props.h"
 #if MALI_WITH_POLY && PAN_ARCH >= 10
 #include "poly/cl/libpoly.h"
 #endif
@@ -1134,15 +1133,54 @@ is_robust_ssbo_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
    }
 }
 
+struct ssbo_size_ctx {
+   const struct vk_pipeline_layout *layout;
+   struct mali_shader_desc_info *desc;
+};
+
+/* Table zero holds dynamic buffers. User sets start at table one. */
+static int
+static_ssbo_size_index(const struct ssbo_size_ctx *ctx, nir_def *resource)
+{
+   if (!ctx->layout)
+      return -1;
+   nir_scalar first = nir_scalar_resolved(resource, 0);
+   nir_scalar index = nir_scalar_resolved(resource, 1);
+   if (!nir_scalar_is_const(first) || !nir_scalar_is_const(index) || nir_scalar_as_uint(index))
+      return -1;
+
+   const unsigned handle = nir_scalar_as_uint(first);
+   const unsigned set = pan_res_handle_get_table(handle) - 1;
+   if (set >= ctx->layout->set_count || set >= MALI_MAX_SETS || !ctx->layout->set_layouts[set])
+      return -1;
+
+   return mali_static_ssbo_index(ctx->desc, mali_descriptor_set_layout(ctx->layout->set_layouts[set]),
+                                 set, pan_res_handle_get_index(handle));
+}
+
 /* get_ssbo_size reads the size word of the Buffer descriptor through the
  * resource-table-as-buffer table 62. */
 static bool
-lower_get_ssbo_size(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+lower_get_ssbo_size(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_get_ssbo_size)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
+
+   /* For a fixed compute binding the size can travel with the dispatch.
+    * Keep the native resource handle for the actual buffer access. */
+   if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
+      const int pos = static_ssbo_size_index(data, intr->src[0].ssa);
+      if (pos >= 0) {
+         const unsigned off = offsetof(struct mali_compute_sysvals, static_ssbo_sizes[pos]);
+         nir_def *size = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
+                                                .base = MALI_SYSVALS_PUSH_CONST_BASE + off,
+                                                .range = 4, .align_mul = 4);
+         nir_def_replace(&intr->def, size);
+         return true;
+      }
+   }
 
    nir_def *res_handle = nir_channel(b, intr->src[0].ssa, 0);
    nir_def *table_idx = nir_ushr_imm(b, res_handle, 24);
@@ -1388,10 +1426,8 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
    NIR_PASS(_, nir, pan_nir_lower_image_ms);
 
    /* Per-type descriptor tables (mali_shader.h). */
-   const struct pan_model *model = mali_device_physical(dev)->model;
-   const bool snapshot_ssbos = model && model->gpu_prod_id == PAN_PROD_ID(7, 0, 3);
    if (!mali_nir_lower_descriptors_v7(nir, rs, ssbo_addr_format(rs), info->layout, &s->desc,
-                                      &s->v7, snapshot_ssbos))
+                                      &s->v7))
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 #else
    mali_nir_lower_descriptors(nir, rs, info->layout, &s->desc);
@@ -1468,8 +1504,9 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
    }
 
 #if PAN_ARCH >= 9
+   struct ssbo_size_ctx sizes = {.layout = info->layout, .desc = &s->desc};
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_get_ssbo_size,
-            nir_metadata_control_flow, NULL);
+            nir_metadata_control_flow, &sizes);
    NIR_PASS(_, nir, nir_shader_instructions_pass, pack_buf_idx,
             nir_metadata_control_flow, NULL);
 #else
@@ -4441,8 +4478,6 @@ shader_serialize(struct vk_pipeline_cache_object *object, struct blob *blob)
    blob_write_uint32(blob, s->v7.direct_slots);
    blob_write_uint32(blob, s->v7.direct_sampler_base);
    blob_write_uint32(blob, s->v7.copy_set_mask);
-   blob_write_uint32(blob, s->v7.static_ssbo_count);
-   blob_write_bytes(blob, s->v7.static_ssbo_map, sizeof(s->v7.static_ssbo_map));
    blob_write_uint32(blob, s->v7.map_count);
    blob_write_bytes(blob, s->v7.map, s->v7.map_count * sizeof(uint32_t));
    blob_write_uint32(blob, s->v7.data_size);
@@ -4518,10 +4553,6 @@ shader_deserialize(struct vk_pipeline_cache *cache, const void *key_data,
    s->v7.direct_slots = blob_read_uint32(blob);
    s->v7.direct_sampler_base = blob_read_uint32(blob);
    s->v7.copy_set_mask = blob_read_uint32(blob);
-   s->v7.static_ssbo_count = blob_read_uint32(blob);
-   blob_copy_bytes(blob, s->v7.static_ssbo_map, sizeof(s->v7.static_ssbo_map));
-   if (s->v7.static_ssbo_count > ARRAY_SIZE(s->v7.static_ssbo_map))
-      goto fail;
    s->v7.map_count = blob_read_uint32(blob);
    const void *map = blob_read_bytes(blob, s->v7.map_count * sizeof(uint32_t));
    s->v7.data_size = blob_read_uint32(blob);
@@ -4529,6 +4560,8 @@ shader_deserialize(struct vk_pipeline_cache *cache, const void *key_data,
 #endif
 
    if (blob->overrun || s->info.stage != stage ||
+       s->desc.static_ssbo_count > MALI_STATIC_SSBO_COUNT ||
+       (s->desc.static_ssbo_count && stage != MESA_SHADER_COMPUTE) ||
        s->desc.dyn_bufs.count > MALI_MAX_DYNAMIC_BUFFERS)
       goto fail;
 #if PAN_ARCH < 9

@@ -285,21 +285,6 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
       }
    }
 
-   /* These bindings are fixed for the lifetime of the recorded dispatch. */
-   for (unsigned i = 0; i < v7->static_ssbo_count; ++i) {
-      const unsigned handle = v7->static_ssbo_map[i];
-      const unsigned set_idx = MALI_COPY_DESC_HANDLE_SET(handle);
-      const unsigned slot = MALI_COPY_DESC_HANDLE_INDEX(handle);
-      if (set_idx >= MALI_MAX_SETS)
-         continue;
-      const struct mali_descriptor_set *set = desc ? desc->sets[set_idx] : NULL;
-      if (set && slot < set->desc_count && set->cpu) {
-         const uint8_t *slots = set->host ? set->host : set->cpu;
-         memcpy(out->static_ssbos[i], slots + (size_t)slot * MALI_DESCRIPTOR_SIZE,
-                sizeof(out->static_ssbos[i]));
-      }
-   }
-
    /* A direct set is the stage's Texture and Sampler table: its slots,
     * indexed as laid out, the Sampler table from the set's first sampler
     * (mali_nir_lower_descriptors_v7.c). */
@@ -424,7 +409,7 @@ add_copy_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, const struct 
    const uint32_t groups[3] = {count, 1, 1};
    const uint32_t local[3] = {1, 1, 1};
    const uint64_t fau =
-      mali_compute_fau(cmd, copy, NULL, push, push_size, base, groups) & BITFIELD64_MASK(56);
+      mali_compute_fau(cmd, copy, NULL, NULL, push, push_size, base, groups) & BITFIELD64_MASK(56);
    const uint64_t tsd = copy_tsd(cmd, copy, groups);
    if (vk_command_buffer_has_error(&cmd->vk) || !tsd || (copy->fau.total_count && !fau))
       return false;

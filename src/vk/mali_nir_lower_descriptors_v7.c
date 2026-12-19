@@ -65,8 +65,7 @@ struct lower_desc_ctx {
    struct hash_table_u64 *ht;
    bool add_bounds_checks;
    nir_address_format ssbo_addr_format;
-   struct mali_v7_shader_desc *v7;
-   bool snapshot_ssbos;
+   struct mali_shader_desc_info *desc;
    uint32_t used_set_mask;
    bool needs_set_addrs;
    struct desc_map dyn_ubos;
@@ -257,7 +256,7 @@ build_res_reindex(nir_builder *b, nir_def *orig, nir_def *delta, nir_address_for
 static nir_def *
 load_static_ssbo(nir_builder *b, struct lower_desc_ctx *ctx, nir_def *res_index)
 {
-   if (!ctx->snapshot_ssbos)
+   if (ctx->stage != MESA_SHADER_COMPUTE)
       return NULL;
 
    nir_scalar table = nir_scalar_resolved(res_index, 0);
@@ -271,35 +270,9 @@ load_static_ssbo(nir_builder *b, struct lower_desc_ctx *ctx, nir_def *res_index)
    const unsigned slot = nir_scalar_as_uint(first_slot);
    const struct mali_descriptor_set_layout *layout =
       set < MALI_MAX_SETS ? ctx->set_layouts[set] : NULL;
-   /* Recording-time copies are safe only for fixed, ordinary bindings.
-    * Keep reading from GPU memory for layouts or bindings that allow
-    * descriptor updates after recording, including partially bound arrays. */
-   if (!layout || layout->flags || layout->has_variable_count)
+   const int position = mali_static_ssbo_index(ctx->desc, layout, set, slot);
+   if (position < 0)
       return NULL;
-
-   bool eligible = false;
-   for (unsigned binding = 0; binding < layout->binding_count; ++binding) {
-      const struct mali_descriptor_set_binding_layout *bl = &layout->bindings[binding];
-      if (bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && bl->desc_idx == slot &&
-          bl->desc_count == 1 && !bl->flags) {
-         eligible = true;
-         break;
-      }
-   }
-   if (!eligible)
-      return NULL;
-
-   const unsigned handle = MALI_COPY_DESC_HANDLE(set, slot);
-   unsigned position = 0;
-   while (position < ctx->v7->static_ssbo_count &&
-          ctx->v7->static_ssbo_map[position] != handle)
-      ++position;
-   if (position == MALI_V7_STATIC_SSBO_COUNT)
-      return NULL;
-   if (position == ctx->v7->static_ssbo_count) {
-      ctx->v7->static_ssbo_map[position] = handle;
-      ++ctx->v7->static_ssbo_count;
-   }
 
    const unsigned offset =
       offsetof(struct mali_compute_sysvals, v7_desc.static_ssbos) + position * 16;
@@ -992,7 +965,7 @@ mali_nir_lower_descriptors_v7(nir_shader *nir, const struct vk_pipeline_robustne
                               nir_address_format ssbo_addr_format,
                               const struct vk_pipeline_layout *layout,
                               struct mali_shader_desc_info *desc_info,
-                              struct mali_v7_shader_desc *v7, bool snapshot_ssbos)
+                              struct mali_v7_shader_desc *v7)
 {
    bool ok = true;
    struct lower_desc_ctx ctx = {
@@ -1002,8 +975,7 @@ mali_nir_lower_descriptors_v7(nir_shader *nir, const struct vk_pipeline_robustne
          rs->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
       .ssbo_addr_format = ssbo_addr_format,
-      .v7 = v7,
-      .snapshot_ssbos = snapshot_ssbos && nir->info.stage == MESA_SHADER_COMPUTE,
+      .desc = desc_info,
    };
    bool progress = false;
 
@@ -1016,8 +988,6 @@ mali_nir_lower_descriptors_v7(nir_shader *nir, const struct vk_pipeline_robustne
    v7->direct_slots = 0;
    v7->direct_sampler_base = 0;
    v7->copy_set_mask = 0;
-   v7->static_ssbo_count = 0;
-   memset(v7->static_ssbo_map, 0, sizeof(v7->static_ssbo_map));
 
    ctx.ht = _mesa_hash_table_u64_create(NULL);
 

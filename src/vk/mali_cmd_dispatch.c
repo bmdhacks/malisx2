@@ -96,7 +96,7 @@ dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
 
    const struct mali_thread_props tp = mali_thread_props(cmd->dev);
 
-   uint64_t fau = mali_compute_fau(cmd, cs, push, push_size, base, groups);
+   uint64_t fau = mali_compute_fau(cmd, cs, desc, push, push_size, base, groups);
    uint64_t srt = mali_compute_res_table(cmd, cs, desc, textures, texture_count);
    uint64_t tsd = mali_compute_tsd(cmd, cs, &tp, indirect ? NULL : groups);
    if (vk_command_buffer_has_error(&cmd->vk) || !srt || !tsd ||
@@ -201,7 +201,7 @@ MALI_PER_ARCH(cmd_vt_dispatch_shader)(struct mali_cmd_buffer *cmd, const struct 
    const uint32_t base[3] = {0, 0, 0};
    if (!cs || !cs->spd[MALI_SPD_MAIN] || !groups[0] || !groups[1] || !groups[2])
       return;
-   uint64_t fau = mali_compute_fau(cmd, cs, push, push_size, base, groups);
+   uint64_t fau = mali_compute_fau(cmd, cs, NULL, push, push_size, base, groups);
    uint64_t srt = mali_compute_res_table(cmd, cs, NULL, NULL, 0);
    if (vk_command_buffer_has_error(&cmd->vk) || !srt || (cs->fau.total_count && !fau))
       return;
@@ -326,7 +326,7 @@ MALI_PER_ARCH(cmd_vt_dispatch_shader_indirect)(struct mali_cmd_buffer *cmd,
       return;
    /* The counts the FAU block holds are not read (the tessellator's
     * kernels use the global invocation ID). */
-   uint64_t fau = mali_compute_fau(cmd, cs, push, push_size, base, one);
+   uint64_t fau = mali_compute_fau(cmd, cs, NULL, push, push_size, base, one);
    uint64_t srt = mali_compute_res_table(cmd, cs, NULL, NULL, 0);
    if (vk_command_buffer_has_error(&cmd->vk) || !srt || (cs->fau.total_count && !fau))
       return;

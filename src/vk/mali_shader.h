@@ -186,7 +186,7 @@ static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==
 #define MALI_SHADER_V7 0
 #endif
 
-#define MALI_V7_STATIC_SSBO_COUNT 2
+#define MALI_STATIC_SSBO_COUNT 2
 
 struct mali_compute_sysvals {
    struct {
@@ -205,8 +205,12 @@ struct mali_compute_sysvals {
     * dispatch's dynamic storage buffer table (mali_jm_desc_v7.c). */
    struct {
       mali_aligned_u64 sets[MALI_MAX_SETS + 1];
-      uint32_t static_ssbos[MALI_V7_STATIC_SSBO_COUNT][4];
+      uint32_t static_ssbos[MALI_STATIC_SSBO_COUNT][4];
    } v7_desc;
+#else
+   /* Resource handles supply addresses. Only explicit size queries need
+    * a descriptor word in the dispatch's uniforms. */
+   uint32_t static_ssbo_sizes[MALI_STATIC_SSBO_COUNT];
 #endif
 } __attribute__((aligned(8)));
 
@@ -214,10 +218,6 @@ struct mali_compute_sysvals {
    (MAX2(sizeof(struct mali_graphics_sysvals),                                 \
          sizeof(struct mali_compute_sysvals)) / MALI_FAU_WORD_SIZE)
 #define MALI_MAX_PUSH_CONST_FAUS (MALI_MAX_PUSH_CONSTANTS_SIZE / MALI_FAU_WORD_SIZE)
-
-static_assert(sizeof(struct mali_compute_sysvals) + MALI_MAX_PUSH_CONSTANTS_SIZE <=
-              MALI_FAU_WORD_COUNT * MALI_FAU_WORD_SIZE,
-              "compute system values and API push constants fit in FAU");
 
 /*
  * FAU word `w` of a sysval block (zero past its end). The blocks are
@@ -260,6 +260,10 @@ struct mali_ubo_push_word {
 /* Constant 64-bit words the driver puts in a shader's FAU block (texture
  * handles, mali_shader.c "Constant texture handles"). */
 #define MALI_MAX_SHADER_FAU_CONSTS 8
+
+static_assert(sizeof(struct mali_compute_sysvals) + MALI_MAX_PUSH_CONSTANTS_SIZE <=
+                 (MALI_FAU_WORD_COUNT - MALI_MAX_SHADER_FAU_CONSTS) * MALI_FAU_WORD_SIZE,
+              "compute system values, push constants and texture handles fit in FAU");
 
 /*
  * Which FAU words the shader reads. The command buffer builds the
@@ -334,6 +338,9 @@ mali_shader_fau_consts(const struct mali_shader_fau *fau, uint64_t *out)
 struct mali_shader_desc_info {
    uint32_t used_set_mask;
    uint32_t driver_table_prefix;
+   /* Fixed storage buffers read through compute system values. */
+   uint32_t static_ssbo_count;
+   uint32_t static_ssbo_map[MALI_STATIC_SSBO_COUNT];
    /* v7: the dynamic uniform buffers first (v7.dyn_ubo_count of them),
     * then the dynamic storage buffers. */
    struct {
@@ -360,6 +367,36 @@ struct mali_shader_desc_info {
     * reads the attribute descriptors at the start of table 0. */
    bool needs_varying_descs;
 };
+
+/* A fixed, ordinary binding stays unchanged from recording to dispatch.
+ * Leave mutable sets, partially bound arrays and dynamic offsets live. */
+static inline int
+mali_static_ssbo_index(struct mali_shader_desc_info *desc,
+                       const struct mali_descriptor_set_layout *layout, unsigned set,
+                       unsigned slot)
+{
+   if (!layout || layout->flags || layout->has_variable_count)
+      return -1;
+
+   const uint32_t handle = MALI_COPY_DESC_HANDLE(set, slot);
+   for (unsigned i = 0; i < desc->static_ssbo_count; ++i) {
+      if (desc->static_ssbo_map[i] == handle)
+         return i;
+   }
+   if (desc->static_ssbo_count == MALI_STATIC_SSBO_COUNT)
+      return -1;
+
+   for (unsigned i = 0; i < layout->binding_count; ++i) {
+      const struct mali_descriptor_set_binding_layout *bl = &layout->bindings[i];
+      if (bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && bl->desc_idx == slot &&
+          bl->desc_count == 1 && !bl->flags) {
+         unsigned idx = desc->static_ssbo_count++;
+         desc->static_ssbo_map[idx] = handle;
+         return idx;
+      }
+   }
+   return -1;
+}
 
 /*
  * The Bifrost (v7) descriptor model, panvk_v7's
@@ -422,8 +459,6 @@ struct mali_v7_shader_desc {
    /* The sets the map copies from, one bit each. A direct set nothing is
     * copied from is not among them. */
    uint32_t copy_set_mask;
-   uint32_t static_ssbo_count;
-   uint32_t static_ssbo_map[MALI_V7_STATIC_SSBO_COUNT];
    /* The direct set (mali_nir_lower_descriptors_v7.c): every texture and
     * sampler of the stage comes from this set, laid out for update after
     * bind, by its slot in it. The stage's Texture and Sampler tables are
@@ -700,8 +735,7 @@ bool mali_nir_lower_descriptors_v7(nir_shader *nir,
                                    nir_address_format ssbo_addr_format,
                                    const struct vk_pipeline_layout *layout,
                                    struct mali_shader_desc_info *desc_info,
-                                   struct mali_v7_shader_desc *v7,
-                                   bool snapshot_ssbos);
+                                   struct mali_v7_shader_desc *v7);
 /* v7 (mali_nir_lower_bounded_loads.c): load_global_bounded, which
  * nir_lower_explicit_io emits for a robust storage buffer load in a shader
  * whose options have has_load_global_bounded, as a load whose offset is

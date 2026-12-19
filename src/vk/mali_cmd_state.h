@@ -203,6 +203,7 @@ mali_compute_task_axis(const struct mali_thread_props *tp, const struct mali_sha
  */
 static inline uint64_t
 mali_compute_fau(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
+                 const struct mali_desc_state *desc,
 #if PAN_ARCH < 9
                  const struct mali_v7_desc_tables *t,
 #endif
@@ -230,13 +231,26 @@ mali_compute_fau(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
    sv.common.push_uniforms = p.gpu;
 #if PAN_ARCH < 9
    sv.common.constant_data = cs->v7.data_mem.gpu_va;
-   if (t) {
+   if (t)
       mali_v7_desc_sysvals(t, cs, sv.v7_desc.sets);
-      if (cs->v7.static_ssbo_count)
-         memcpy(sv.v7_desc.static_ssbos, t->static_ssbos,
-                cs->v7.static_ssbo_count * sizeof(t->static_ssbos[0]));
-   }
 #endif
+
+   for (unsigned i = 0; i < cs->desc.static_ssbo_count; ++i) {
+      const uint32_t h = cs->desc.static_ssbo_map[i];
+      const unsigned idx = MALI_COPY_DESC_HANDLE_SET(h);
+      const unsigned slot = MALI_COPY_DESC_HANDLE_INDEX(h);
+      const struct mali_descriptor_set *set = desc && idx < MALI_MAX_SETS ? desc->sets[idx] : NULL;
+      if (!set || slot >= set->desc_count || !set->cpu)
+         continue;
+      const uint8_t *slots = set->host ? set->host : set->cpu;
+      const uint8_t *entry = slots + (size_t)slot * MALI_DESCRIPTOR_SIZE;
+#if PAN_ARCH < 9
+      memcpy(sv.v7_desc.static_ssbos[i], entry, sizeof(sv.v7_desc.static_ssbos[i]));
+#else
+      /* The same low size word that lower_get_ssbo_size reads. */
+      memcpy(&sv.static_ssbo_sizes[i], entry + 4, sizeof(uint32_t));
+#endif
+   }
 
    uint64_t pc[MALI_MAX_PUSH_CONST_FAUS];
    memset(pc, 0, sizeof(pc));

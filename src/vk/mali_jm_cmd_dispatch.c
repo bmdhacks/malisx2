@@ -228,7 +228,7 @@ add_patch_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
 
    const struct mali_thread_props tp = mali_thread_props(cmd->dev);
    const uint32_t zero[3] = {0, 0, 0}, one[3] = {1, 1, 1};
-   const uint64_t pfau = mali_compute_fau(cmd, pc, &push, sizeof(push), zero, one);
+   const uint64_t pfau = mali_compute_fau(cmd, pc, NULL, &push, sizeof(push), zero, one);
    const uint64_t psrt = mali_compute_res_table(cmd, pc, NULL, NULL, 0);
    const uint64_t ptsd = mali_compute_tsd(cmd, pc, &tp, one);
    if (vk_command_buffer_has_error(&cmd->vk) || !psrt || !ptsd ||
@@ -309,7 +309,7 @@ dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
       rsd = state.gpu;
    }
    const uint64_t fau =
-      mali_compute_fau(cmd, cs, &tables, push, push_size, base, groups) & BITFIELD64_MASK(56);
+      mali_compute_fau(cmd, cs, desc, &tables, push, push_size, base, groups) & BITFIELD64_MASK(56);
    /* An indirect dispatch's count is not known here: no groups, which
     * gives its WLS the most instances the cores hold at once. */
    const uint64_t tsd = mali_compute_tsd(cmd, cs, &tp, indirect ? NULL : groups);
@@ -374,7 +374,7 @@ dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
 #else
    const struct mali_thread_props tp = mali_thread_props(cmd->dev);
 
-   const uint64_t fau = mali_compute_fau(cmd, cs, push, push_size, base, groups);
+   const uint64_t fau = mali_compute_fau(cmd, cs, desc, push, push_size, base, groups);
    const uint64_t srt = mali_compute_res_table(cmd, cs, desc, textures, texture_count);
    /* An indirect dispatch's count is not known here: no groups, which
     * gives its WLS the most instances the cores hold at once, and task
@@ -454,7 +454,7 @@ MALI_PER_ARCH(jm_cmd_meta_job)(struct mali_cmd_buffer *cmd, struct mali_jm_chain
    if (!mali_v7_desc_prepare(cmd, cs, NULL, true, &tables))
       return false;
    const uint64_t fau =
-      mali_compute_fau(cmd, cs, &tables, push, push_size, base, groups) & BITFIELD64_MASK(56);
+      mali_compute_fau(cmd, cs, NULL, &tables, push, push_size, base, groups) & BITFIELD64_MASK(56);
    const uint64_t tsd = mali_compute_tsd(cmd, cs, &tp, groups);
    if (vk_command_buffer_has_error(&cmd->vk) || !tsd || (cs->fau.total_count && !fau))
       return false;
@@ -480,7 +480,7 @@ MALI_PER_ARCH(jm_cmd_meta_job)(struct mali_cmd_buffer *cmd, struct mali_jm_chain
       cfg.samplers = tables.tables[MALI_V7_DESC_TABLE_SAMPLER];
    }
 #else
-   const uint64_t fau = mali_compute_fau(cmd, cs, push, push_size, base, groups);
+   const uint64_t fau = mali_compute_fau(cmd, cs, NULL, push, push_size, base, groups);
    const uint64_t srt = mali_compute_res_table(cmd, cs, NULL, NULL, 0);
    const uint64_t tsd = mali_compute_tsd(cmd, cs, &tp, groups);
    if (vk_command_buffer_has_error(&cmd->vk) || !srt || !tsd || (cs->fau.total_count && !fau))

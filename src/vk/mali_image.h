@@ -41,10 +41,12 @@ struct mali_physical_device;
 
 /* Vulkan requires an image resource size limit of at least 2 GiB, even
  * when a heap cannot supply backing memory for an image that large. */
+#define MALI_IMAGE_MIN_RESOURCE_SIZE (2ull << 30)
+
 static inline VkDeviceSize
 mali_image_resource_limit(VkDeviceSize allocation_limit)
 {
-   return MAX2(allocation_limit, 2ull << 30);
+   return MAX2(allocation_limit, MALI_IMAGE_MIN_RESOURCE_SIZE);
 }
 
 /*

@@ -581,6 +581,10 @@ copy_to_buffer_rt(struct mali_cmd_buffer *cmd, const struct mali_image *img, uns
        dst->row_stride < (uint64_t)w * elem)
       return false;
    const bool afbc = mali_image_is_afbc(img);
+   /* Fetch a tiled 32-bit color texel as R32_UINT. The texture unit does
+    * the u-interleaved addressing and preserves all 32 bits. */
+   const bool sample_src = afbc || (src->tile_shift == 4 && elem == 4 &&
+                                   !util_format_is_depth_or_stencil(img->planes[plane].format));
 
    /* The target: lives as long as the command buffer, like the
     * descriptors built from it. */
@@ -604,9 +608,9 @@ copy_to_buffer_rt(struct mali_cmd_buffer *cmd, const struct mali_image *img, uns
    target->base = dst->base;
 
    struct mali_meta_fs_key key = {
-      .copy_src_tex = afbc,
+      .copy_src_tex = sample_src,
       .copy_elem_log2 = util_logbase2(elem),
-      .copy_wide = !afbc && !surface_fits32(src, sx, sy, w, h, 1),
+      .copy_wide = !sample_src && !surface_fits32(src, sx, sy, w, h, 1),
    };
    key.rt_op[0] = MALI_META_FS_COPY_OUT;
    key.rt_type[0] = MALI_META_FS_UINT;
@@ -624,7 +628,7 @@ copy_to_buffer_rt(struct mali_cmd_buffer *cmd, const struct mali_image *img, uns
 
    uint32_t tex[1][8];
    unsigned ntex = 0;
-   if (afbc) {
+   if (sample_src) {
       if (!MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, img, plane, copy_read_format(img, plane),
                                                  level, layer, 1, tex[ntex++])) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);

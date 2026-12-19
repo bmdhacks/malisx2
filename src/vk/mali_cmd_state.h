@@ -242,13 +242,14 @@ mali_compute_fau(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
       const struct mali_descriptor_set *set = desc && idx < MALI_MAX_SETS ? desc->sets[idx] : NULL;
       if (!set || slot >= set->desc_count || !set->cpu)
          continue;
+#if PAN_ARCH < 9
       const uint8_t *slots = set->host ? set->host : set->cpu;
       const uint8_t *entry = slots + (size_t)slot * MALI_DESCRIPTOR_SIZE;
-#if PAN_ARCH < 9
       memcpy(sv.v7_desc.static_ssbos[i], entry, sizeof(sv.v7_desc.static_ssbos[i]));
 #else
-      /* The same low size word that lower_get_ssbo_size reads. */
-      memcpy(&sv.static_ssbo_sizes[i], entry + 4, sizeof(uint32_t));
+      const int size_idx = mali_ssbo_size_index(set->layout, slot);
+      if (size_idx >= 0)
+         sv.static_ssbo_sizes[i] = set->ssbo_sizes[size_idx];
 #endif
    }
 

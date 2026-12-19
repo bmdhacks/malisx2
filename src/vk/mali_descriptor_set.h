@@ -77,9 +77,13 @@ struct mali_descriptor_set {
     * mali_desc_set_slots). gpu and cpu are 0/NULL for a layout without
     * slots (dynamic buffers only, or empty). */
    uint32_t desc_count;
-   /* v7: what null descriptors are written as (mali_device::v7_null);
-    * NULL on other arches. */
-   const struct mali_v7_null_descs *v7_null;
+   union {
+      /* v7: what null descriptors are written as (mali_device::v7_null). */
+      const struct mali_v7_null_descs *v7_null;
+      /* v9+: the size words of layout->ssbo_size_slots. Dispatches can
+       * read these without fetching from uncached descriptor memory. */
+      uint32_t ssbo_sizes[MALI_STATIC_SSBO_COUNT];
+   };
    /* Elements of the layout's variable-count binding in this set, 0 if it
     * has none. */
    uint32_t variable_count;

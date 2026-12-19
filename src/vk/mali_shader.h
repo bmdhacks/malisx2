@@ -186,8 +186,6 @@ static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==
 #define MALI_SHADER_V7 0
 #endif
 
-#define MALI_STATIC_SSBO_COUNT 2
-
 struct mali_compute_sysvals {
    struct {
       uint32_t x, y, z;
@@ -377,6 +375,11 @@ mali_static_ssbo_index(struct mali_shader_desc_info *desc,
 {
    if (!layout || layout->flags || layout->has_variable_count)
       return -1;
+
+#if !MALI_SHADER_V7
+   if (mali_ssbo_size_index(layout, slot) < 0)
+      return -1;
+#endif
 
    const uint32_t handle = MALI_COPY_DESC_HANDLE(set, slot);
    for (unsigned i = 0; i < desc->static_ssbo_count; ++i) {

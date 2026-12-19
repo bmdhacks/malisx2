@@ -35,6 +35,7 @@
 
 /* One hardware descriptor. */
 #define MALI_DESCRIPTOR_SIZE 32
+#define MALI_STATIC_SSBO_COUNT 2
 
 /* v7 (Bifrost) has no Null descriptor. A null image view's slot holds the
  * device's null Texture (mali_descriptor_set.h, mali_v7_null_descs), which
@@ -117,7 +118,19 @@ struct mali_descriptor_set_layout {
     * is allocated with (mali_descriptor_set::variable_count). */
    bool has_variable_count;
    uint32_t variable_binding;
+   /* The first two fixed storage buffer slots, or UINT32_MAX. */
+   uint32_t ssbo_size_slots[MALI_STATIC_SSBO_COUNT];
 };
+
+static inline int
+mali_ssbo_size_index(const struct mali_descriptor_set_layout *layout, uint32_t slot)
+{
+   for (unsigned i = 0; i < MALI_STATIC_SSBO_COUNT; ++i) {
+      if (layout->ssbo_size_slots[i] == slot)
+         return i;
+   }
+   return -1;
+}
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(mali_descriptor_set_layout, vk.base,
                                VkDescriptorSetLayout,

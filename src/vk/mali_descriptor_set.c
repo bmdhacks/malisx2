@@ -349,8 +349,18 @@ pack_buffer(uint64_t addr, uint64_t range, bool ssbo, void *out)
 #endif
 }
 
+#if PAN_ARCH >= 9
 static void
-write_buffer(const struct mali_descriptor_set *set, const VkDescriptorBufferInfo *info,
+save_ssbo_size(struct mali_descriptor_set *set, uint32_t slot, const void *desc)
+{
+   const int idx = mali_ssbo_size_index(set->layout, slot);
+   if (idx >= 0)
+      memcpy(&set->ssbo_sizes[idx], (const uint8_t *)desc + 4, sizeof(uint32_t));
+}
+#endif
+
+static void
+write_buffer(struct mali_descriptor_set *set, const VkDescriptorBufferInfo *info,
              uint32_t binding, uint32_t elem, VkDescriptorType type)
 {
    VK_FROM_HANDLE(mali_buffer, buffer, info->buffer);
@@ -381,6 +391,10 @@ write_buffer(const struct mali_descriptor_set *set, const VkDescriptorBufferInfo
       memcpy(&desc, &entry, sizeof(entry));
 #endif
    }
+#if PAN_ARCH >= 9
+   if (ssbo)
+      save_ssbo_size(set, set->layout->bindings[binding].desc_idx + elem, &desc);
+#endif
    write_slot(set, binding, elem, MALI_SUBDESC_NONE, &desc);
 }
 
@@ -564,6 +578,10 @@ copy_descriptors(const VkCopyDescriptorSet *c)
             n = dbl->textures_per_desc;
          else if (dbl->immutable_samplers)
             n = 0;
+#if PAN_ARCH >= 9
+         if (dbl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            save_ssbo_size(dst, dbl->desc_idx + c->dstArrayElement + i, s);
+#endif
          set_store(dst, d, set_load_ptr(src, s), (size_t)n * MALI_DESCRIPTOR_SIZE);
       }
       break;

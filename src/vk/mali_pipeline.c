@@ -476,8 +476,8 @@ stage_to_nir(struct mali_device *dev, VkPipelineCreateFlags2KHR flags, struct st
                        mesa_shader_stage_name(stage));
 
    /* Nonzero bases require VK_PIPELINE_CREATE_DISPATCH_BASE_BIT. Folding
-    * the base to zero lets Bifrost use the hardware IDs directly. */
-   const bool has_base_workgroup_id = PAN_ARCH != 7 || stage != MESA_SHADER_COMPUTE ||
+    * the base to zero lets ordinary pipelines use the hardware IDs directly. */
+   const bool has_base_workgroup_id = stage != MESA_SHADER_COMPUTE ||
                                      (flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR);
    MALI_PER_ARCH(shader_preprocess)(dev, st->nir, has_base_workgroup_id);
    return VK_SUCCESS;
@@ -1956,7 +1956,7 @@ create_compute_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    _mesa_blake3_init(&h);
    _mesa_blake3_update(&h, "cs", 2);
    _mesa_blake3_update(&h, cs.stage_hash, sizeof(cs.stage_hash));
-   if (PAN_ARCH == 7 && !(flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR))
+   if (!(flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR))
       _mesa_blake3_update(&h, "zero-base", sizeof("zero-base") - 1);
    hash_layout(&h, layout);
    _mesa_blake3_final(&h, cs.key);

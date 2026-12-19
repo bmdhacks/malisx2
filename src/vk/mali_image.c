@@ -417,10 +417,9 @@ image_layout(struct mali_device *dev, struct mali_image *image,
    }
    image->size = offset;
 
-   /* maxResourceSize: an image has to fit one allocation. */
-   if (image->size > pdev->vk.properties.maxMemoryAllocationSize)
+   if (image->size > mali_image_resource_limit(pdev->vk.properties.maxMemoryAllocationSize))
       return layout_error(report, dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                          "image of %llu bytes is above maxMemoryAllocationSize",
+                          "image of %llu bytes is above maxResourceSize",
                           (unsigned long long)image->size);
    return VK_SUCCESS;
 }

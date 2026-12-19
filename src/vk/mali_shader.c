@@ -2332,9 +2332,8 @@ v7_vec4_load_align(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 #endif
 
-#if PAN_ARCH == 7
 static bool
-v7_is_fragment_idiv(const nir_instr *instr, UNUSED const void *data)
+is_fragment_idiv(const nir_instr *instr, UNUSED const void *data)
 {
    if (instr->type != nir_instr_type_alu)
       return false;
@@ -2346,9 +2345,9 @@ v7_is_fragment_idiv(const nir_instr *instr, UNUSED const void *data)
 
 /* Recognize a scaled integer window coordinate after nir_lower_wpos_center.
  * With sample shading off, (float(pixel_xy) + 0.5) truncated to int is
- * exactly pixel_xy. Bifrost's pixel coordinate is unsigned 16-bit. */
+ * exactly pixel_xy. The hardware pixel coordinate is unsigned 16-bit. */
 static nir_def *
-v7_scaled_pixel_coordinate(nir_builder *b, nir_scalar s)
+scaled_pixel_coordinate(nir_builder *b, nir_scalar s)
 {
    unsigned shift = 0;
    if (nir_def_instr(s.def)->type == nir_instr_type_alu && nir_scalar_alu_op(s) == nir_op_ishl) {
@@ -2384,14 +2383,14 @@ v7_scaled_pixel_coordinate(nir_builder *b, nir_scalar s)
 }
 
 static nir_def *
-v7_lower_fragment_idiv(nir_builder *b, nir_instr *instr, UNUSED void *data)
+lower_fragment_idiv(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    b->cursor = nir_before_instr(instr);
    nir_def *numer = nir_ssa_for_alu_src(b, alu, 0);
    nir_def *denom = nir_ssa_for_alu_src(b, alu, 1);
    if (numer->num_components == 1 && !b->shader->info.fs.uses_sample_shading) {
-      nir_def *pixel = v7_scaled_pixel_coordinate(b, nir_scalar_resolved(numer, 0));
+      nir_def *pixel = scaled_pixel_coordinate(b, nir_scalar_resolved(numer, 0));
       if (pixel) {
          /* n < 2^22 and, for d >= 2, n/d < 2^21. The FP32 product of
           * exact n and the reciprocal (within 2.5 ULP) is within 1.0
@@ -2410,6 +2409,7 @@ v7_lower_fragment_idiv(nir_builder *b, nir_instr *instr, UNUSED void *data)
    nir_def *n = nir_iabs(b, numer);
    nir_def *d = nir_iabs(b, denom);
 
+   /* Require every component of this invocation to fit. */
    nir_if *bounded = nir_push_if(b, nir_ball(b, nir_ult_imm(b, n, 1u << 19)));
    bounded->control = nir_selection_control_dont_flatten;
    /* Small magnitudes, such as pixel coordinates, need only one integer
@@ -2432,7 +2432,6 @@ v7_lower_fragment_idiv(nir_builder *b, nir_instr *instr, UNUSED void *data)
    nir_pop_if(b, bounded);
    return nir_if_phi(b, fast, &alu->def);
 }
-#endif
 
 static VkResult
 compile_nir(struct mali_device *dev, nir_shader *nir,
@@ -2453,11 +2452,9 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
 #if PAN_ARCH < 9
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, v7_vec4_load_align, nir_metadata_all, NULL);
 #endif
-#if PAN_ARCH == 7
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_shader_lower_instructions,
-               v7_is_fragment_idiv, v7_lower_fragment_idiv, NULL);
-#endif
+               is_fragment_idiv, lower_fragment_idiv, NULL);
    pan_postprocess_nir(nir, &inputs, &s->info);
 
    /* pan_nir_lower_noperspective_vs multiplies each generic output by W

@@ -280,6 +280,7 @@ struct mali_v7_desc_tables {
    uint64_t tables[MALI_V7_DESC_TABLE_COUNT];
    uint64_t img_attribs;                      /* the images' Attribute descriptors */
    uint64_t dyn_ssbos;                        /* the dynamic storage buffer table */
+   uint32_t static_ssbos[MALI_V7_STATIC_SSBO_COUNT][4];
    uint64_t sets[MALI_MAX_SETS];              /* the bound sets' memory, 0 when unbound */
    uint32_t set_desc_counts[MALI_MAX_SETS];   /* their slot counts */
    /* Filling the copied entries on the CPU (mali_v7_desc_copy): the

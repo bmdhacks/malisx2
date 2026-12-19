@@ -285,6 +285,21 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
       }
    }
 
+   /* These bindings are fixed for the lifetime of the recorded dispatch. */
+   for (unsigned i = 0; i < v7->static_ssbo_count; ++i) {
+      const unsigned handle = v7->static_ssbo_map[i];
+      const unsigned set_idx = MALI_COPY_DESC_HANDLE_SET(handle);
+      const unsigned slot = MALI_COPY_DESC_HANDLE_INDEX(handle);
+      if (set_idx >= MALI_MAX_SETS)
+         continue;
+      const struct mali_descriptor_set *set = desc ? desc->sets[set_idx] : NULL;
+      if (set && slot < set->desc_count && set->cpu) {
+         const uint8_t *slots = set->host ? set->host : set->cpu;
+         memcpy(out->static_ssbos[i], slots + (size_t)slot * MALI_DESCRIPTOR_SIZE,
+                sizeof(out->static_ssbos[i]));
+      }
+   }
+
    /* A direct set is the stage's Texture and Sampler table: its slots,
     * indexed as laid out, the Sampler table from the set's first sampler
     * (mali_nir_lower_descriptors_v7.c). */

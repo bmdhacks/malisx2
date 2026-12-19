@@ -719,7 +719,7 @@ get_meta_dev(struct mali_device *dev, enum mali_meta_shader m)
                            ? build_tess_nir(dev, m)
 #endif
                            : build_meta_nir(dev, m);
-      MALI_PER_ARCH(shader_preprocess)(dev, nir);
+      MALI_PER_ARCH(shader_preprocess)(dev, nir, true);
 
       const struct vk_pipeline_robustness_state rs = {
          .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,

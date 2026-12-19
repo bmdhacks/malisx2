@@ -350,7 +350,7 @@ get_copy_shader(struct mali_cmd_buffer *cmd, struct mali_shader **slot,
    s = *slot;
    if (!s) {
       nir_shader *nir = build(dev);
-      MALI_PER_ARCH(shader_preprocess)(dev, nir);
+      MALI_PER_ARCH(shader_preprocess)(dev, nir, true);
 
       const struct vk_pipeline_robustness_state rs = {
          .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,

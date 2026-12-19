@@ -2419,16 +2419,55 @@ scaled_pixel_coordinate(nir_builder *b, nir_scalar s)
    return nir_ishl_imm(b, nir_u2u32(b, nir_channel(b, nir_load_pixel_coord(b), xy.comp)), shift);
 }
 
+/* Keep an unknown numerator on the normal division path. A run-time
+ * range check can make adjacent fragments execute both divisions. */
+static bool
+small_idiv_numerator(nir_scalar s)
+{
+   const int32_t limit = 1 << 19;
+   if (nir_scalar_is_const(s)) {
+      int64_t value = nir_scalar_as_int(s);
+      return value > -limit && value < limit;
+   }
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_i2i32:
+   case nir_op_u2u32:
+      return nir_scalar_chase_alu_src(s, 0).def->bit_size <= 16;
+   case nir_op_extract_i8:
+   case nir_op_extract_u8:
+   case nir_op_extract_i16:
+   case nir_op_extract_u16:
+      return true;
+   case nir_op_iand:
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar mask = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(mask) && nir_scalar_as_uint(mask) < (uint32_t)limit)
+            return true;
+      }
+      return false;
+   case nir_op_ishr:
+   case nir_op_ushr: {
+      nir_scalar shift = nir_scalar_chase_alu_src(s, 1);
+      return nir_scalar_is_const(shift) && (nir_scalar_as_uint(shift) & 31) >= 13;
+   }
+   default:
+      return false;
+   }
+}
+
 static nir_def *
 lower_fragment_idiv(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    b->cursor = nir_before_instr(instr);
-   nir_def *numer = nir_ssa_for_alu_src(b, alu, 0);
-   nir_def *denom = nir_ssa_for_alu_src(b, alu, 1);
-   if (numer->num_components == 1 && !b->shader->info.fs.uses_sample_shading) {
-      nir_def *pixel = scaled_pixel_coordinate(b, nir_scalar_resolved(numer, 0));
+   if (alu->def.num_components == 1 && !b->shader->info.fs.uses_sample_shading) {
+      nir_scalar x = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
+      nir_def *pixel = scaled_pixel_coordinate(b, x);
       if (pixel) {
+         nir_def *denom = nir_ssa_for_alu_src(b, alu, 1);
          /* n < 2^22 and, for d >= 2, n/d < 2^21. The FP32 product of
           * exact n and the reciprocal (within 2.5 ULP) is within 1.0
           * of n/d. An integer remainder corrects either direction. */
@@ -2443,12 +2482,16 @@ lower_fragment_idiv(nir_builder *b, nir_instr *instr, UNUSED void *data)
          return nir_bcsel(b, nir_ilt_imm(b, denom, 0), nir_ineg(b, q), q);
       }
    }
+
+   for (unsigned i = 0; i < alu->def.num_components; ++i) {
+      if (!small_idiv_numerator(nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, i), 0)))
+         return NULL;
+   }
+
+   nir_def *numer = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *denom = nir_ssa_for_alu_src(b, alu, 1);
    nir_def *n = nir_iabs(b, numer);
    nir_def *d = nir_iabs(b, denom);
-
-   /* Require every component of this invocation to fit. */
-   nir_if *bounded = nir_push_if(b, nir_ball(b, nir_ult_imm(b, n, 1u << 19)));
-   bounded->control = nir_selection_control_dont_flatten;
    /* Small magnitudes, such as pixel coordinates, need only one integer
     * correction. Bias the positive FP32 reciprocal down by 8 ULP to cover
     * reciprocal and multiplication rounding. Below 2^19, the combined
@@ -2459,15 +2502,7 @@ lower_fragment_idiv(nir_builder *b, nir_instr *instr, UNUSED void *data)
    nir_def *q = nir_f2u32(b, nir_fmul(b, nir_u2f32(b, n), rcp));
    nir_def *r = nir_isub(b, n, nir_imul(b, q, d));
    q = nir_iadd(b, q, nir_b2i32(b, nir_uge(b, r, d)));
-   nir_def *fast = nir_bcsel(b, nir_ilt_imm(b, nir_ixor(b, numer, denom), 0),
-                            nir_ineg(b, q), q);
-
-   nir_push_else(b, bounded);
-   /* Move the original division so the lowering iterator skips it. */
-   nir_instr_move(b->cursor, instr);
-   b->cursor = nir_after_instr(instr);
-   nir_pop_if(b, bounded);
-   return nir_if_phi(b, fast, &alu->def);
+   return nir_bcsel(b, nir_ilt_imm(b, nir_ixor(b, numer, denom), 0), nir_ineg(b, q), q);
 }
 
 static VkResult

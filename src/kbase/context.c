@@ -60,12 +60,10 @@ open_device(struct mali_kbase *kb, const char *path)
  * We propose UK 1.20, the r44p1 CSF interface, and accept 1.18 to 1.20
  * back. The kernel answers min(its minor, ours) when the major matches and
  * its own version otherwise, so "1.20" means "a CSF kernel at 1.20 or
- * newer" (the RG 477V is 1.21); many MediaTek phones answer 1.18. Between
- * those the interface differs only in the group create ioctl (csf.c picks
- * the form by minor). The blob also accepts older minors; below 1.18 the
- * tracking page has to be mapped before any allocation, and below 1.14
- * tiler heap init has no buf_desc_va. We do neither, so such a kernel is
- * refused here, loudly, instead of failing later in some ioctl.
+ * newer" (the RG 477V is 1.21). MediaTek r32p1 answers 1.18 but needs the
+ * older allocation, heap and group requests. Each falls back on ENOTTY.
+ * Below 1.18 a tracking page must be mapped before any allocation, so we
+ * refuse those kernels here.
  *
  * If that check fails with EPERM, the kernel is a job-manager one: it
  * reserves this ioctl number and answers it with EPERM without touching

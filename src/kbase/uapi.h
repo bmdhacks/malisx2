@@ -30,9 +30,9 @@
 
 /* The UK (user-kernel) interface version we propose. The kernel answers a
  * VERSION_CHECK with min(its minor, our minor) for major 1. We accept
- * answers from KB_UK_MIN_MINOR up. Between 1.18 and 1.20 the interface
- * differs only in QUEUE_GROUP_CREATE, whose 112-byte form arrived in 1.19
- * (1.20 added a kernel-side check on inherited fds and nothing for us).
+ * answers from KB_UK_MIN_MINOR up. Standard 1.19 added the 112-byte
+ * QUEUE_GROUP_CREATE. Some vendor kernels report 1.18 but support only
+ * earlier forms of individual requests.
  * Below 1.18 the tracking page has to be mapped before any allocation,
  * which we do not do. */
 #define KB_UK_VERSION_MAJOR 1
@@ -411,6 +411,12 @@ union kb_ioctl_get_cpu_gpu_timeinfo {
    _IOWR(KB_IOCTL_TYPE, 58, union kb_ioctl_cs_queue_group_create)
 #define KB_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 \
    _IOWR(KB_IOCTL_TYPE, 58, union kb_ioctl_cs_queue_group_create_1_18)
+/* MediaTek r32p1 advertises UK 1.18 but uses the earlier input prefixes.
+ * The outputs fit in those prefixes at the same offsets. */
+#define KB_IOCTL_CS_QUEUE_GROUP_CREATE_1_6 \
+   _IOC(_IOC_READ | _IOC_WRITE, KB_IOCTL_TYPE, 42, offsetof(union kb_ioctl_cs_queue_group_create, in.dvs_buf))
+#define KB_IOCTL_CS_TILER_HEAP_INIT_1_13 \
+   _IOC(_IOC_READ | _IOC_WRITE, KB_IOCTL_TYPE, 48, offsetof(union kb_ioctl_cs_tiler_heap_init, in.buf_desc_va))
 #define KB_IOCTL_MEM_EXEC_INIT    _IOW(KB_IOCTL_TYPE, 38, struct kb_ioctl_mem_exec_init)
 #define KB_IOCTL_CS_GET_GLB_IFACE _IOWR(KB_IOCTL_TYPE, 51, union kb_ioctl_cs_get_glb_iface)
 #define KB_IOCTL_VERSION_CHECK    _IOWR(KB_IOCTL_TYPE, 52, struct kb_ioctl_version_check)
@@ -664,8 +670,10 @@ KB_CHECK_SIZE(union kb_ioctl_get_cpu_gpu_timeinfo, 32);
 _Static_assert(KB_IOCTL_GET_CPU_GPU_TIMEINFO == 0xc0208032, "GET_CPU_GPU_TIMEINFO");
 _Static_assert(KB_IOCTL_CS_QUEUE_GROUP_CREATE == 0xc070803a, "GROUP_CREATE");
 _Static_assert(KB_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 == 0xc028803a, "GROUP_CREATE_1_18");
+_Static_assert(KB_IOCTL_CS_QUEUE_GROUP_CREATE_1_6 == 0xc020802a, "GROUP_CREATE_1_6");
 _Static_assert(KB_IOCTL_CS_QUEUE_GROUP_TERMINATE == 0x4008802b, "GROUP_TERMINATE");
 _Static_assert(KB_IOCTL_CS_TILER_HEAP_INIT == 0xc0188030, "TILER_HEAP_INIT");
+_Static_assert(KB_IOCTL_CS_TILER_HEAP_INIT_1_13 == 0xc0108030, "TILER_HEAP_INIT_1_13");
 _Static_assert(KB_IOCTL_CS_EVENT_SIGNAL == 0x802c, "CS_EVENT_SIGNAL");
 
 /* ---------------------------------------------------------------------- */

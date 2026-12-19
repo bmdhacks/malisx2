@@ -39,8 +39,7 @@ mali_kbase_group_create(struct mali_kbase *kb,
 {
    /* Tiler endpoint 0 only, every fragment and compute endpoint, at most
     * 1 tiler and 64 fragment/compute endpoints, no CSI exception handlers
-    * (no incremental rendering). A 1.18 kernel knows only the 40-byte
-    * form of the ioctl; the 112-byte form adds fields we leave zero. */
+    * (no incremental rendering). Older forms omit fields we leave zero. */
    union kb_ioctl_cs_queue_group_create gc;
    memset(&gc, 0, sizeof(gc));
    gc.in.tiler_mask = 1;
@@ -58,7 +57,12 @@ mali_kbase_group_create(struct mali_kbase *kb,
       union kb_ioctl_cs_queue_group_create_1_18 old;
       memcpy(&old, &gc, sizeof(old));
       ret = kb_ioctl(kb, KB_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &old);
-      memcpy(&gc.out, &old.out, sizeof(old.out));
+      if (ret == -ENOTTY) {
+         /* r32p1 treats csi_handlers as padding and stops before dvs_buf. */
+         ret = kb_ioctl(kb, KB_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &gc);
+      } else if (ret >= 0) {
+         memcpy(&gc.out, &old.out, sizeof(old.out));
+      }
    } else {
       ret = kb_ioctl(kb, KB_IOCTL_CS_QUEUE_GROUP_CREATE, &gc);
    }
@@ -249,6 +253,9 @@ mali_kbase_tiler_heap_init(struct mali_kbase *kb,
    hi.in.group_id = info->group_id;
    hi.in.buf_desc_va = info->buf_desc_va;
    long ret = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT, &hi);
+   /* The r32p1 form ends before buf_desc_va. */
+   if (ret == -ENOTTY && kb->uk_minor == 18)
+      ret = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT_1_13, &hi);
    if (ret < 0) {
       KB_LOG(kb, "CS_TILER_HEAP_INIT (%u x %u bytes, max %u) failed: %s",
              info->initial_chunks, info->chunk_size, info->max_chunks,

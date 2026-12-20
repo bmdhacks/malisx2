@@ -447,13 +447,12 @@ fail:
  * Android's gralloc wrapper and the Vulkan loader pass the 0 on. The
  * buffer's real layout is in its private handle, which is what the gralloc
  * mapper reads it from. The handle is two fds (the buffer's dma-buf and a
- * memfd of metadata) followed by 37 ints; this is the front of it.
+ * memfd of metadata) followed by vendor-specific integers.
  *
  * The layout is the one a handle from the RG Vita Pro (RK3576) shows: two
  * zero ints after the stride that Rockchip's published gralloc source does
  * not have, then the 32-bit format and modifiers at 0x44 and plane 0 at
- * 0x4c ({0, 7680, 1920, 1080} for a 1920x1080 RGBA8888 buffer). The checks
- * below refuse a handle laid out any other way rather than misread it.
+ * 0x4c ({0, 7680, 1920, 1080} for a 1920x1080 RGBA8888 buffer).
  */
 #define ARM_GRALLOC_VERSION  12          /* sizeof(native_handle_t) */
 #define ARM_GRALLOC_NUM_FDS  2
@@ -490,6 +489,38 @@ _Static_assert(sizeof(struct arm_gralloc_handle) ==
                   3 * sizeof(int) + 4 * (ARM_GRALLOC_NUM_FDS + ARM_GRALLOC_NUM_INTS),
                "arm gralloc handle size");
 
+/* On Allwinner A523/A527 the first four words can follow a -1 sentinel.
+ * The allocated format and the planes stay at words 10 and 12 in both
+ * variants. Rockchip puts its format at 12 and its modifiers at 13, where
+ * these handles carry the byte pitch. */
+static uint32_t
+allwinner_stride_px(const int *p, const struct mali_image *image, const char **why)
+{
+   const int *header = p + (p[0] == -1);
+   const unsigned bpp = util_format_get_blocksize(image->planes[0].format);
+   if (header[0] != ARM_GRALLOC_MAGIC || header[1] != (int)image->vk.extent.width ||
+       header[2] != (int)image->vk.extent.height || header[3] != p[10] ||
+       mali_ahb_vk_format(p[10]) != vk_format_srgb_to_linear(image->vk.format) ||
+       p[11] || p[12] || p[25] != 1) {
+      *why = "the Allwinner handle does not describe the requested linear image";
+      return 0;
+   }
+   for (unsigned i = 16; i < 24; i++) {
+      if (p[i]) {
+         *why = "the Allwinner handle has more than one plane";
+         return 0;
+      }
+   }
+   const int pitch = p[13], width = p[14], height = p[15], size = p[24];
+   if (width < header[1] || height < header[2] || pitch <= 0 || pitch % bpp ||
+       (uint64_t)width * bpp > (uint32_t)pitch || size <= 0 ||
+       (uint64_t)pitch * height > (uint32_t)size) {
+      *why = "the Allwinner allocation does not hold its rows";
+      return 0;
+   }
+   return pitch / bpp;
+}
+
 /*
  * Plane 0's row stride in pixels from an Arm gralloc handle, or 0 with a
  * reason. A handle is taken for one only if its counts, magic and
@@ -508,6 +539,10 @@ arm_gralloc_stride_px(const int *handle, const struct mali_image *image, const c
       *why = "the handle is not an Arm gralloc 4 handle (its fd and int counts)";
       return 0;
    }
+   const int *p = handle + 3 + ARM_GRALLOC_NUM_FDS;
+   if (handle[2] == 55 && p[10] != 0)
+      return allwinner_stride_px(p, image, why);
+
    memcpy(&h, handle, sizeof(h));
    if (h.magic != ARM_GRALLOC_MAGIC) {
       *why = "the handle is not an Arm gralloc 4 handle (its magic)";

@@ -82,9 +82,14 @@ mali_wsi_no_afbc_usage(const char *property_value, bool *fallback)
 uint64_t
 mali_wsi_arch_no_afbc_usage(unsigned arch, const char *property_value)
 {
+   /* The vendor bit 0x0200000000000000 that earlier releases returned on
+    * arch 11 only Arm/MediaTek gralloc understands; Google's gralloc on
+    * Tensor (Pixel) ignores it and hands back AFBC RGBA8888 anyway, which
+    * then DPU-page-faults against our linear writes. CPU_READ_RARELY is
+    * the gralloc-neutral way to ask for a linear buffer. */
    bool fallback;
-   const uint64_t bits = mali_wsi_no_afbc_usage(property_value, &fallback);
-   return fallback && (arch == 11 || arch == 12) ? 0x0200000000000000ull : bits;
+   (void)arch;
+   return mali_wsi_no_afbc_usage(property_value, &fallback);
 }
 
 #ifndef VK_USE_PLATFORM_ANDROID_KHR

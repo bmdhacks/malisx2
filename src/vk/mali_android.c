@@ -112,6 +112,7 @@ mali_hal_open(const struct hw_module_t *mod, const char *id, struct hw_device_t 
 /* Gralloc usage                                                           */
 
 static char no_afbc_property[PROP_VALUE_MAX];
+static uint64_t no_afbc_usage;
 static util_once_flag no_afbc_once = UTIL_ONCE_FLAG_INIT;
 
 static void
@@ -119,17 +120,18 @@ no_afbc_usage_init(void)
 {
    bool fallback;
    __system_property_get("ro.vendor.arm.gralloc.no_afbc_usage_flags", no_afbc_property);
-   mali_wsi_no_afbc_usage(no_afbc_property, &fallback);
+   no_afbc_usage = mali_wsi_no_afbc_usage(no_afbc_property, &fallback);
    if (fallback)
       mesa_logw("malisx2: ro.vendor.arm.gralloc.no_afbc_usage_flags is not readable or "
-                "not a usable value (\"%s\")", no_afbc_property);
+                "not a usable value (\"%s\"); asking for buffers the CPU can read, which are "
+                "linear", no_afbc_property);
 }
 
 uint64_t
-mali_wsi_swapchain_no_afbc(unsigned arch)
+mali_wsi_swapchain_no_afbc(void)
 {
    util_call_once(&no_afbc_once, no_afbc_usage_init);
-   return mali_wsi_arch_no_afbc_usage(arch, no_afbc_property);
+   return no_afbc_usage;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -148,7 +150,7 @@ mali_GetSwapchainGrallocUsage2ANDROID(VkDevice _device, VkFormat format,
                        "shared presentable images are not supported");
    const VkResult result =
       mali_wsi_gralloc_usage(mali_device_physical(dev), format, imageUsage,
-                             mali_wsi_swapchain_no_afbc(mali_device_physical(dev)->arch),
+                             mali_wsi_swapchain_no_afbc(),
                              grallocConsumerUsage, grallocProducerUsage);
    /* Once per process: what gralloc is asked for decides whether a buffer
     * comes back linear, so it belongs next to the buffers' own log line. */
@@ -400,7 +402,7 @@ mali_android_alloc_ahb(struct mali_device *dev, const struct mali_image *image, 
                           "%u sample(s)", image->vk.format, image->vk.image_type,
                           image->vk.mip_levels, image->vk.samples);
       result = mali_wsi_gralloc_usage(pdev, image->vk.format, image->vk.usage,
-                                      mali_wsi_swapchain_no_afbc(pdev->arch), &consumer,
+                                      mali_wsi_swapchain_no_afbc(), &consumer,
                                       &producer);
       if (result != VK_SUCCESS)
          return result;

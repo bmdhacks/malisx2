@@ -123,7 +123,9 @@ VkResult mali_wsi_ahb_image_layout(struct mali_device *dev, struct mali_image *i
  * if the property could not be read). The property names the vendor usage
  * bit that this device's gralloc takes as "no AFBC". Vendors pick
  * different bits (0x20000000 on Unisoc, 0x0200000000000000 on MediaTek),
- * and a bit gralloc does not know is ignored, which leaves AFBC on.
+ * and a bit gralloc does not know is ignored, which leaves AFBC on. The
+ * Pixels set no property: there the display controller took the rows we
+ * wrote for AFBC headers, and the kernel panicked on the page fault.
  *
  * The property is not always readable from an application (SELinux), or
  * set. Then no vendor bit is guessed, since a wrong one is ignored or means
@@ -135,20 +137,12 @@ VkResult mali_wsi_ahb_image_layout(struct mali_device *dev, struct mali_image *i
 uint64_t mali_wsi_no_afbc_usage(const char *property_value, bool *fallback);
 
 /*
- * mali_wsi_no_afbc_usage for a GPU of this arch. Without a usable property,
- * arch 11 keeps the bit earlier releases used there (MediaTek's gralloc,
- * the G615 devices this driver has shipped on); other GPUs ask for linear
- * buffers by CPU read, which any Arm gralloc honours.
- */
-uint64_t mali_wsi_arch_no_afbc_usage(unsigned arch, const char *property_value);
-
-/*
  * The no-AFBC usage bits swapchain buffers get on this system: on Android
  * from ro.vendor.arm.gralloc.no_afbc_usage_flags, read once
  * (mali_android.c); elsewhere there is no property service, so the answer
  * for an unreadable property.
  */
-uint64_t mali_wsi_swapchain_no_afbc(unsigned arch);
+uint64_t mali_wsi_swapchain_no_afbc(void);
 
 /*
  * The gralloc usage for swapchain images of this format and image usage
@@ -211,6 +205,9 @@ VkResult mali_wsi_image_bind_gralloc_fds(struct mali_device *dev, struct mali_im
  * gralloc itself keeps there), after checking that the handle is one of
  * those and agrees with the image. Without a stride and without such a
  * handle the buffer is refused. Otherwise as mali_wsi_image_bind_gralloc_fds.
+ *
+ * A buffer whose handle is known (mali_ahb_handle_layout) and says AFBC is
+ * refused too: the image is written as rows.
  */
 VkResult mali_wsi_image_bind_native_handle(struct mali_device *dev, struct mali_image *image,
                                            const int *handle, int stride_px,

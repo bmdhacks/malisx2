@@ -60,8 +60,14 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
    /* A few queries (ARMSX2 resets two at a time): Write Value jobs, one per
     * counter and one for the availability word. */
    if ((uint64_t)queryCount * (pool->val_count + 1) <= 2 * MALI_QUERY_RESET_JOBS_MAX) {
-      /* Not valid inside a render pass instance (Vulkan). */
-      struct mali_jm_chain *c = mali_jm_cmd_vtc_value(cmd);
+      /* Fragment jobs publish occlusion query availability. Resetting
+       * on the ordinary vtc chain could run ahead of that publication.
+       * Give the small reset the same dependencies as the bulk fill. */
+      const bool occlusion = pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION;
+      if (occlusion)
+         MALI_PER_ARCH(cmd_query_fence)(cmd, true);
+      struct mali_jm_chain *c = occlusion ? mali_jm_cmd_vtc_transfer(cmd) :
+                                            mali_jm_cmd_vtc_value(cmd);
       if (!c)
          return;
       for (uint32_t i = 0; i < queryCount; i++) {
@@ -74,6 +80,8 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
                                       mali_query_avail_va(pool, firstQuery + i), 0, true))
             return;
       }
+      if (occlusion)
+         MALI_PER_ARCH(cmd_query_fence)(cmd, false);
       return;
    }
 

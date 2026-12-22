@@ -2048,6 +2048,11 @@ VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdSetDepthCullMALISX2)(VkCommandBuffer commandBuffer, uint32_t flags)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   if (unlikely(cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
    const uint8_t cull = (flags & VK_DEPTH_CULL_OVERRIDE_BIT_MALISX2) ? (uint8_t)(flags & 7) : 0;
    /* The Viewport's Maximum Z carries the far-plane tolerance, the
     * fragment RSD the near and far discards. */
@@ -2065,6 +2070,11 @@ VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdSetDepthCullBelowMALISX2)(VkCommandBuffer commandBuffer, VkBool32 enable, float depth)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   if (unlikely(cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
    const bool set = enable && depth == depth;
    if (set != cmd->jm.depth_cull_below_set || (set && depth != cmd->jm.depth_cull_below)) {
       if (cmd->jm.depth_cull & VK_DEPTH_CULL_BELOW_BIT_MALISX2)
@@ -2097,6 +2107,11 @@ MALI_PER_ARCH(CmdSetIndexRangeMALISX2)(VkCommandBuffer commandBuffer, uint32_t f
                                        uint32_t maxIndex)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   if (unlikely(cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
    cmd->jm.idx_hint.set = minIndex <= maxIndex;
    cmd->jm.idx_hint.ib = cmd->gfx.draw.ib.addr;
    cmd->jm.idx_hint.first = firstIndex;

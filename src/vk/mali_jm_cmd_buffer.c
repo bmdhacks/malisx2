@@ -1452,8 +1452,14 @@ cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    if (!cmd)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   VkResult result =
-      vk_command_buffer_init(pool, &cmd->vk, &MALI_PER_ARCH(cmd_buffer_ops), level);
+   VkResult result = vk_command_buffer_init_with_params(
+      &cmd->vk, &(struct vk_command_buffer_init_params){
+         .pool = pool,
+         .ops = &MALI_PER_ARCH(cmd_buffer_ops),
+         .level = level,
+         .needs_cmd_queue = dev->vk.command_dispatch_table &&
+                            level == VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+      });
    if (result != VK_SUCCESS) {
       vk_free(&pool->alloc, cmd);
       return result;

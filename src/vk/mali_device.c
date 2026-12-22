@@ -32,6 +32,8 @@
 
 #include "util/hash_table.h"
 #include "util/stack_array.h"
+#include "vk_cmd_enqueue_entrypoints.h"
+#include "vk_common_entrypoints.h"
 #include "mali_image.h"
 #include "mali_layout_check.h"
 #include "mali_pipeline.h"
@@ -469,25 +471,34 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
     * stubs. Only the first layer depends on pdev->arch; everything below
     * it is the same table regardless of which GPU this is.
     */
+   const struct vk_device_entrypoint_table *arch_entrypoints =
+      pdev->arch == 7 ? &mali_v7_device_entrypoints :
+      pdev->arch == 9 ? &mali_v9_device_entrypoints :
+      pdev->arch == 10 ? &mali_v10_device_entrypoints :
+      pdev->arch == 12 ? &mali_v12_device_entrypoints : &mali_v11_device_entrypoints;
+   const bool queue_secondary = pdev->arch == 7;
    struct vk_device_dispatch_table dispatch;
-   vk_device_dispatch_table_from_entrypoints(
-      &dispatch,
-      pdev->arch == 7    ? &mali_v7_device_entrypoints
-      : pdev->arch == 9  ? &mali_v9_device_entrypoints
-      : pdev->arch == 10 ? &mali_v10_device_entrypoints
-      : pdev->arch == 12 ? &mali_v12_device_entrypoints
-                         : &mali_v11_device_entrypoints,
-      true);
+   if (queue_secondary) {
+      /* Enqueue externally on secondary buffers, then dispatch directly
+       * to the driver when executing their commands on a primary. */
+      vk_device_dispatch_table_from_entrypoints(
+         &dispatch, &vk_cmd_enqueue_unless_primary_device_entrypoints, true);
+      vk_device_dispatch_table_from_entrypoints(&dev->primary_cmd_dispatch, arch_entrypoints, true);
+      vk_device_dispatch_table_from_entrypoints(
+         &dev->primary_cmd_dispatch, &mali_device_entrypoints, false);
+      vk_device_dispatch_table_from_entrypoints(
+         &dev->primary_cmd_dispatch, &vk_common_device_entrypoints, false);
+      vk_device_dispatch_table_from_entrypoints(
+         &dev->primary_cmd_dispatch, &mali_waist_device_entrypoints, false);
+   }
+   vk_device_dispatch_table_from_entrypoints(&dispatch, arch_entrypoints, !queue_secondary);
    vk_device_dispatch_table_from_entrypoints(&dispatch, &mali_device_entrypoints, false);
 #ifndef __ANDROID__
    /* The swapchain and present side of the shared WSI (VK_KHR_display). */
    vk_device_dispatch_table_from_entrypoints(&dispatch, &wsi_device_entrypoints, false);
 #endif
-   /* Secondary command buffers are not implemented. Mesa's common
-    * vkCmdExecuteCommands replays a vk_cmd_queue through
-    * command_dispatch_table, and this driver sets up neither, so the stub
-    * has to be in place before vk_device_init adds the common layer. */
-   dispatch.CmdExecuteCommands = mali_waist_CmdExecuteCommands;
+   if (!queue_secondary)
+      dispatch.CmdExecuteCommands = mali_waist_CmdExecuteCommands;
 
    /* On v7 VK_MALISX2_descriptor_indexing is VK_EXT_descriptor_indexing to
     * Mesa's runtime, which supports only the latter where the former is
@@ -527,6 +538,8 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_dispatch_table_from_entrypoints(&dev->vk.dispatch_table,
                                              &mali_waist_device_entrypoints, false);
    mali_cpuprof_install(&dev->vk.dispatch_table);
+   if (queue_secondary)
+      dev->vk.command_dispatch_table = &dev->primary_cmd_dispatch;
 
    /* The queue requests are checked before the kernel is touched. One
     * family, MALI_QUEUE_COUNT queues, no protected queues. */

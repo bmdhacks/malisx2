@@ -390,6 +390,7 @@ struct mali_tls_buf {
 
 struct mali_device {
    struct vk_device vk;
+   struct vk_device_dispatch_table primary_cmd_dispatch;
 
    /* This device's kbase context (a VkDevice owns one, as in the blob). */
    struct mali_kbase *kbase;

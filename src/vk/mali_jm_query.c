@@ -62,7 +62,11 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
    if ((uint64_t)queryCount * (pool->val_count + 1) <= 2 * MALI_QUERY_RESET_JOBS_MAX) {
       /* Fragment jobs publish occlusion query availability. Resetting
        * on the ordinary vtc chain could run ahead of that publication.
-       * Give the small reset the same dependencies as the bulk fill. */
+       * Give the small reset the same dependencies as the bulk fill.
+       * Timestamps written by fragment work can be overtaken the same way.
+       * They keep the cheaper order: when ARMSX2 times the GPU it resets two
+       * in each command buffer, and the dependencies would hold up its
+       * vertex work. */
       const bool occlusion = pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION;
       if (occlusion)
          MALI_PER_ARCH(cmd_query_fence)(cmd, true);

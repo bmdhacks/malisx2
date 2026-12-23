@@ -3071,11 +3071,11 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       }
       nir_assign_io_var_locations(nir, nir_var_shader_out);
       lower_nir_io(nir, true);
-#if PAN_ARCH == 7
-      /* The Bifrost backend clamps the lower bound of PointSize. */
+      /* The hardware draws points larger than pointSizeRange allows. The
+       * compiler (pan_postprocess_nir) clamps the lower bound. */
       NIR_PASS(_, nir, nir_lower_point_size, 0.0f,
                pdev->vk.properties.pointSizeRange[1]);
-
+#if PAN_ARCH == 7
       /* Stores of vertices the indices do not name: v7 runs a vertex
        * shader over the whole index range (no IDVS). */
       if (!info->meta && nir->info.writes_memory)

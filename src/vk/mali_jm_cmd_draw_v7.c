@@ -1176,7 +1176,21 @@ scan_u32(const uint32_t *idx, uint32_t n, bool restart, uint32_t *min_out, uint3
    uint32x4_t vmin = vdupq_n_u32(UINT32_MAX), vmax = vdupq_n_u32(0);
    const uint32x4_t all = vdupq_n_u32(UINT32_MAX);
    uint32_t i = 0;
-   for (; i + 32 <= n; i += 32) {
+   uint32_t min = UINT32_MAX, max = 0;
+
+   /* Align pairs of vector loads without reading before the bound range. */
+   if (n >= 40) {
+      for (; (uintptr_t)(idx + i) & 31; ++i) {
+         const uint32_t v = idx[i];
+         min = MIN2(min, v);
+         if (!restart || v != UINT32_MAX)
+            max = MAX2(max, v);
+      }
+      vmin = vdupq_n_u32(min);
+      vmax = vdupq_n_u32(max);
+   }
+
+   for (; n - i >= 32; i += 32) {
       uint32x4_t v[8];
       for (unsigned k = 0; k < 8; k++)
          v[k] = vld1q_u32(idx + i + 4 * k);
@@ -1185,7 +1199,8 @@ scan_u32(const uint32_t *idx, uint32_t n, bool restart, uint32_t *min_out, uint3
          vmax = vmaxq_u32(vmax, restart ? vbicq_u32(v[k], vceqq_u32(v[k], all)) : v[k]);
       }
    }
-   uint32_t min = vminvq_u32(vmin), max = vmaxvq_u32(vmax);
+   min = vminvq_u32(vmin);
+   max = vmaxvq_u32(vmax);
    for (; i < n; i++) {
       const uint32_t v = idx[i];
       min = MIN2(min, v);

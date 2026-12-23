@@ -45,8 +45,12 @@
  *    (mali_jm_query.c). The query also changes the fragment RSD, whose pixel
  *    kill and ZS update operations are chosen as if the draw wrote depth
  *    (build_fs_rsd, mali_pipeline_state.c rsd_earlyzs);
- *  - no multiview, layered passes draw into layer 0 (as on v9:
- *    mali_jm_cmd_draw.c's file comment).
+ *  - layered passes draw into layer 0 (as on v9: mali_jm_cmd_draw.c's file
+ *    comment). A draw in a multiview pass is drawn once per view
+ *    (draw_views): a Vertex and a Tiler job each, the Tiler job on the
+ *    view's layer's context, with the view index in both stages' FAU
+ *    blocks (gl_ViewIndex is a system value on v7, mali_shader.c). A pass
+ *    without a view mask pays one test per draw call.
  *
  * Job dependencies (Mesa pan_jc.h rules): a stage whose tables were
  * rebuilt gets a descriptor copy job (a Compute job) in front of the
@@ -54,9 +58,10 @@
  * whose FAU block holds uniform buffer words gets a job that copies them
  * in, also in front of the Vertex job. The Vertex job's Dependency 1 is
  * the vertex shader's last copy job, the Tiler job's Dependency 1 the
- * Vertex job and its Dependency 2 the previous tiler-side job. A pending
- * barrier goes to the draw's first job, and to the Vertex job as well
- * when that first job is a fragment shader's copy.
+ * Vertex job; its Dependency 2 is 0, as the Tiler jobs of a chain are
+ * tiled in chain order (mali_jm_chain_dep2). A pending barrier goes to
+ * the draw's first job, and to the Vertex job as well when that first job
+ * is a fragment shader's copy.
  */
 
 #include "mali_cmd_state.h"
@@ -114,22 +119,9 @@ mali_jm_draw_tmpl_init(struct mali_jm_draw_tmpl *t)
    memset(t, 0, sizeof(*t));
 }
 
-/* The Primitive word's First provoking vertex bit (word 0 only; the count
- * is packed as 1 because the v7 packer encodes it minus one and asserts
- * it is at least 1). */
-static inline uint32_t
-prim_provoking_bit(void)
-{
-   struct mali_primitive_packed p;
-   pan_pack_nodefaults(&p, PRIMITIVE, cfg) {
-      cfg.first_provoking_vertex = true;
-      cfg.index_count = 1;
-   }
-   return p.opaque[0];
-}
-
-/* The Primitive word's Index type field for `type` (word 0 only, the
- * count packed as in prim_provoking_bit). */
+/* The Primitive word's Index type field for `type` (word 0 only; the
+ * count is packed as 1 because the v7 packer encodes it minus one and
+ * asserts it is at least 1). */
 static inline uint32_t
 prim_index_type(enum mali_index_type type)
 {
@@ -779,6 +771,18 @@ emit_attributes(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline
       const struct vk_vertex_binding_state *b = &vi->bindings[a->binding];
       const bool per_instance = b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
       const uint64_t addr = d->vb[a->binding].addr;
+      if (!addr) {
+         /* A null vertex buffer (nullDescriptor): the attribute reads as
+          * constant zero, with W 1 for a format without alpha, as an
+          * attribute past the end of its buffer reads, and nothing is
+          * fetched. */
+         const bool has_w = util_format_get_nr_components(vk_format_to_pipe_format(a->format)) == 4;
+         pan_pack(&adescs[i], ATTRIBUTE, cfg) {
+            cfg.format = (MALI_CONSTANT << 12) |
+                         (has_w ? MALI_RGB_COMPONENT_ORDER_0000 : MALI_RGB_COMPONENT_ORDER_0001);
+         }
+         continue;
+      }
       /* The attribute unit adds the draw's Offset start to the element of
        * a divided buffer as it does to a per-vertex one (Mesa's gallium
        * driver, pan_cmdstream.c), so a per-instance attribute read through
@@ -949,10 +953,12 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
       /* The bind block's three words are the baked position, varying and
        * fragment entries (mali_pipeline.c fill_bind): on v7 the first is
        * the vertex RSD (one for points and triangles alike), the second is
-       * 0 (no varying shader), the third the fragment code address. */
+       * 0 (no varying shader), the third the fragment code address. A
+       * vertex shader with no code has no RSD, and its draws no Vertex
+       * job. */
       t->vs_rsd = bd->spd[0];
       t->fs_code = bd->spd[2];
-      assert(t->vs_rsd);
+      assert(t->vs_rsd || !p->vs->bin_size);
    }
    /* A query that begins or ends changes the RSD only for a shader whose
     * early-ZS choice it changes. */
@@ -1051,8 +1057,8 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
          return false;
    }
    if (d->dirty & MALI_GFX_DIRTY_PASS) {
-      /* Layer 0's context (file comment). */
-      t->tiler = mali_jm_pass_tiler(r, 0);
+      /* Layer 0's context, or the view's (file comment). */
+      t->tiler = mali_jm_pass_tiler(r, d->view_index);
       t->tsd = r->tsd;
    }
 
@@ -1287,14 +1293,14 @@ emit_tiler_job(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di,
                bool ns)
 {
    const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
-   const struct mali_render_state *r = &cmd->gfx.render;
    const struct mali_jm_draw_tmpl *t = &cmd->jm.draw;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
    memcpy(pan_section_ptr(tj.cpu, TILER_JOB, INVOCATION), invocation, sizeof(*invocation));
 
-   /* panvk_emit_tiler_primitive: the baked flags, this draw's index
-    * type, the pass's provoking vertex, and the counts. */
+   /* panvk_emit_tiler_primitive: the baked flags (the pipeline's
+    * provoking vertex among them), this draw's index type, and the
+    * counts. */
    struct mali_primitive_packed prim;
    pan_pack(&prim, PRIMITIVE, cfg) {
       cfg.index_count = di->count;
@@ -1308,8 +1314,7 @@ emit_tiler_job(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di,
    }
    const enum mali_index_type index_type =
       di->indexed ? mali_gfx_index_type(d->ib.index_size) : MALI_INDEX_TYPE_NONE;
-   prim.opaque[0] = (t->prim0 & ~prim_provoking_bit()) | prim_index_type(index_type) |
-                    (r->first_provoking_vertex ? prim_provoking_bit() : 0);
+   prim.opaque[0] = t->prim0 | prim_index_type(index_type);
    if (cmd->jm.depth_cull & VK_DEPTH_CULL_OVERRIDE_BIT_MALISX2) {
       /* vkCmdSetDepthCullMALISX2: the Primitive's Low and High Depth Cull
        * (word 0 bits 16 and 17, genxml v7.xml); outside them the depth is
@@ -1480,9 +1485,14 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       return;
    }
 
-   /* Rasterizer discard: the Vertex job alone, as in panvk, which keeps
-    * the Tiler job only for an occlusion query. */
-   const bool tiling = !st->rs.rasterizer_discard_enable;
+   /* Rasterizer discard, or no position written (mali_gfx_discards): the
+    * Vertex job alone, as in panvk, which keeps the Tiler job only for an
+    * occlusion query. A vertex shader that writes nothing compiles to no
+    * code and has no RSD, and its Vertex job would read one at address 0:
+    * no job at all. */
+   const bool tiling = !mali_gfx_discards(cmd);
+   if (unlikely(!tiling) && !p->vs->bin_size)
+      return;
 
    /* The Invocation of both jobs (panvk_cmd_draw): (1, vertex range,
     * instances) workgroups of one invocation, with the graphics quirks. */
@@ -1518,7 +1528,7 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
     * draw's jobs until that vertex shader is done. While tiler_defer is
     * set, this draw's copy jobs and Vertex job go in ahead of the pending
     * Tiler jobs (mali_jm_cmd_add_job). The Tiler jobs stay in draw order
-    * among themselves (Dependency 2). With a barrier pending they are
+    * among themselves (chain order). With a barrier pending they are
     * linked first, so that it orders this draw's jobs after them. */
    const bool pending = c->pending != 0;
    const bool defer = !pending;
@@ -1592,6 +1602,27 @@ fail:
    cmd->jm.tiler_defer = false;
 }
 
+/* Multiview: draw (or the indirect call) once per view of the pass, with
+ * the view index and the view's layer's context (file comment). Every
+ * stage's FAU block is rebuilt for each view. */
+static void
+set_view(struct mali_gfx_draw_state *d, uint32_t view)
+{
+   d->view_index = view;
+   d->dirty |= MALI_GFX_DIRTY_PASS | MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU;
+}
+
+static ATTRIBUTE_NOINLINE void
+draw_views(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
+{
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   u_foreach_bit(view, cmd->gfx.render.desc.view_mask) {
+      set_view(d, view);
+      draw(cmd, di);
+   }
+   set_view(d, 0);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
                        uint32_t firstVertex, uint32_t firstInstance)
@@ -1603,7 +1634,10 @@ MALI_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint
       .vertex_offset = (int32_t)firstVertex,
       .first_instance = firstInstance,
    };
-   draw(cmd, &di);
+   if (unlikely(cmd->gfx.render.desc.view_mask))
+      draw_views(cmd, &di);
+   else
+      draw(cmd, &di);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1620,7 +1654,10 @@ MALI_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer, uint32_t indexCount
       .first_instance = firstInstance,
       .indexed = true,
    };
-   draw(cmd, &di);
+   if (unlikely(cmd->gfx.render.desc.view_mask))
+      draw_views(cmd, &di);
+   else
+      draw(cmd, &di);
 }
 
 /*
@@ -1772,7 +1809,9 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
    if (!arena)
       return;
 
-   const bool tiling = !st->rs.rasterizer_discard_enable;
+   const bool tiling = !mali_gfx_discards(cmd);
+   if (unlikely(!tiling) && !p->vs->bin_size)
+      return;
    struct mali_invocation_packed invocation;
    const uint32_t one[3] = {1, 1, 1};
    mali_v7_pack_invocation(&invocation, one, one, true);
@@ -1926,6 +1965,26 @@ draw_indirect_call(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
       draw_indirect(cmd, call, i);
 }
 
+static ATTRIBUTE_NOINLINE void
+draw_indirect_views(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
+{
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   u_foreach_bit(view, cmd->gfx.render.desc.view_mask) {
+      set_view(d, view);
+      draw_indirect_call(cmd, call);
+   }
+   set_view(d, 0);
+}
+
+static inline void
+draw_indirect_any(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
+{
+   if (unlikely(cmd->gfx.render.desc.view_mask))
+      draw_indirect_views(cmd, call);
+   else
+      draw_indirect_call(cmd, call);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer buffer,
                                VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
@@ -1937,7 +1996,7 @@ MALI_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer buffer,
       .stride = stride,
       .draws = drawCount,
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1952,7 +2011,7 @@ MALI_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer, VkBuffer bu
       .draws = drawCount,
       .indexed = true,
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1970,7 +2029,7 @@ MALI_PER_ARCH(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer, VkBuffer buff
       .draws = maxDrawCount,
       .count = vk_buffer_address(cbuf, countBufferOffset),
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1989,7 +2048,7 @@ MALI_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer, VkBuff
       .count = vk_buffer_address(cbuf, countBufferOffset),
       .indexed = true,
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 /* vkCmdSetDepthCullMALISX2 (malisx2's own, from vkGetDeviceProcAddr; what

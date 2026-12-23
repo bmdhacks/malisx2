@@ -112,10 +112,12 @@
 
 #include "util/log.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
 
+#include "mali_descriptor_set.h"
 #include "mali_measure.h"
 
 /* One JOB_SUBMIT's worth of atoms being built. jc of a soft fence atom
@@ -216,6 +218,93 @@ record_fault(struct mali_device *dev, const struct kb_jm_event *ev, const char *
    mali_device_record_fault(dev, &f);
 }
 
+/* ---------------------------------------------------------------------- */
+/* MALISX2_MEASURE=overlap                                                 */
+
+/*
+ * One log line per window of the draw-job overlap controller (struct
+ * mali_jm_overlap), at the submit that closes it:
+ *
+ *   malisx2 overlap: t <ms> level <a>-><b> wait <%> (newest <%> older <%>
+ *   unsubmitted <%>) busy <%> submits <n> behind <n>
+ *
+ * Shares are of the window's wall time. wait is what the controller read
+ * (mali_device::gpu_wait_ns). Its parts: sleeping host waits on GPU work
+ * whose newest awaited submission was the newest submitted (nothing queued
+ * behind it: a readback or a wait for idle) or an older one (later work
+ * queued: the GPU is behind), and on a sync not submitted yet.
+ * busy: the time with a submission outstanding, from its submit until its
+ * completion was read (an upper bound: events are read on demand).
+ * behind: submits that found earlier work still running.
+ */
+struct mali_jm_overlap_log {
+   int64_t t0, window_start, busy_from;
+   uint64_t newest_ns, older_ns, unsub_ns, busy_ns;
+   uint64_t wait_ns;   /* mali_device::gpu_wait_ns at the window's start */
+   uint32_t submits, behind;
+};
+
+static void
+overlap_log_idle(struct mali_jm_queue *q)
+{
+   struct mali_jm_overlap_log *l = q->ovl_log;
+   if (l->busy_from && q->completed_seq >= q->seq) {
+      l->busy_ns += os_time_get_nano() - l->busy_from;
+      l->busy_from = 0;
+   }
+}
+
+void
+mali_jm_overlap_note_wait(struct mali_device *dev, uint64_t req, int64_t ns)
+{
+   struct mali_jm_queue *q = dev->jm ? dev->jm->queue : NULL;
+   if (!q || !q->ovl_log)
+      return;
+   if (!req)
+      q->ovl_log->unsub_ns += ns;
+   else if (req >= q->seq)
+      q->ovl_log->newest_ns += ns;
+   else
+      q->ovl_log->older_ns += ns;
+}
+
+/* At a submit (dev->lock held), after the controller's step: a window
+ * closed when its start moved. */
+static void
+overlap_log_submit(struct mali_device *dev, struct mali_jm_queue *q, uint32_t from,
+                   int64_t now)
+{
+   struct mali_jm_overlap_log *l = q->ovl_log;
+   l->submits++;
+   if (q->completed_seq < q->seq)
+      l->behind++;
+   else if (!l->busy_from)
+      l->busy_from = now;
+   if (q->overlap.window_start == l->window_start)
+      return;
+   if (!l->window_start) {
+      l->t0 = now;
+   } else {
+      if (l->busy_from) {
+         l->busy_ns += now - l->busy_from;
+         l->busy_from = now;
+      }
+      const double len = (double)(now - l->window_start) / 100.0;
+      const uint64_t wait = p_atomic_read(&dev->gpu_wait_ns);
+      mesa_logi("malisx2 overlap: t %lld level %u->%u wait %.1f (newest %.1f older %.1f "
+                "unsubmitted %.1f) busy %.1f submits %u behind %u",
+                (long long)((now - l->t0) / 1000000), from, q->overlap.level,
+                (double)(wait - l->wait_ns) / len, (double)l->newest_ns / len,
+                (double)l->older_ns / len, (double)l->unsub_ns / len, (double)l->busy_ns / len,
+                l->submits, l->behind);
+   }
+   const struct mali_jm_overlap_log keep = {
+      .t0 = l->t0, .window_start = q->overlap.window_start, .busy_from = l->busy_from,
+      .wait_ns = q->overlap.window_wait,
+   };
+   *l = keep;
+}
+
 static void
 process_event(struct mali_device *dev, const struct kb_jm_event *ev)
 {
@@ -274,8 +363,11 @@ process_event(struct mali_device *dev, const struct kb_jm_event *ev)
                       event_code_name(ev->event_code));
       }
    }
-   if ((u & MALI_JM_UDATA_TRACKER) && jd->queue && ev->udata[0] > jd->queue->completed_seq)
+   if ((u & MALI_JM_UDATA_TRACKER) && jd->queue && ev->udata[0] > jd->queue->completed_seq) {
       jd->queue->completed_seq = ev->udata[0];
+      if (unlikely(jd->queue->ovl_log))
+         overlap_log_idle(jd->queue);
+   }
 }
 
 /* Read every pending event without blocking. With dev->lock held. */
@@ -1115,7 +1207,8 @@ build_submit(struct mali_device *dev, struct vk_queue_submit *submit, mali_jm_re
  * SIMULTANEOUS_USE command buffer may not have (one job chain cannot run
  * twice at once, so such submissions run one after the other), then
  * restore the words the GPU wrote (mali_jm_cmd_prepare_submit). With
- * dev->lock held; drops it while waiting.
+ * dev->lock held; drops it while waiting. A command buffer appears once
+ * in a submission (queue_submit splits it).
  */
 static VkResult
 prepare_command_buffers(struct mali_device *dev, struct vk_queue_submit *submit)
@@ -1128,12 +1221,6 @@ prepare_command_buffers(struct mali_device *dev, struct vk_queue_submit *submit)
          container_of(submit->command_buffers[c], struct mali_cmd_buffer, vk);
       if (!cmd->jm.resubmit)
          continue;
-      for (uint32_t d = 0; d < c; d++) {
-         if (submit->command_buffers[d] == submit->command_buffers[c])
-            return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                             "a command buffer twice in one submission (SIMULTANEOUS_USE) "
-                             "is not supported on the job manager");
-      }
       if (!cmd->jm.submitted)
          continue;
       const int64_t start = os_time_get_nano();
@@ -1150,8 +1237,8 @@ prepare_command_buffers(struct mali_device *dev, struct vk_queue_submit *submit)
    return VK_SUCCESS;
 }
 
-VkResult
-MALI_PER_ARCH(queue_submit)(struct vk_queue *vkq, struct vk_queue_submit *submit)
+static VkResult
+submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
 {
    struct mali_device *dev = container_of(vkq->base.device, struct mali_device, vk);
    struct mali_jm_device *jd = dev->jm;
@@ -1232,6 +1319,12 @@ MALI_PER_ARCH(queue_submit)(struct vk_queue *vkq, struct vk_queue_submit *submit
    if (result == VK_SUCCESS) {
       if (built) {
          mali_jm_heap_note_submit(jd, q->submit_tiled, q->submit_heap_waits);
+         const int64_t now = os_time_get_nano();
+         const uint32_t from = q->overlap.level;
+         if (mali_jm_overlap_step(&q->overlap, now, p_atomic_read(&dev->gpu_wait_ns)))
+            p_atomic_set(&q->overlap.level, q->overlap.level);
+         if (unlikely(q->ovl_log))
+            overlap_log_submit(dev, q, from, now);
          q->seq++;
          q->tracker = tracker;
          /* Everything already finished and was read meanwhile. */
@@ -1243,6 +1336,13 @@ MALI_PER_ARCH(queue_submit)(struct vk_queue *vkq, struct vk_queue_submit *submit
             container_of(submit->command_buffers[c], struct mali_cmd_buffer, vk);
          cmd->jm.submitted = true;
          cmd->jm.last_seq = q->seq;
+         /* A ONE_TIME_SUBMIT command buffer cannot run again before it is
+          * reset: its TLS buffers are free once this submission has
+          * completed. */
+         if (!cmd->jm.resubmit && !list_is_empty(&cmd->tls_bufs)) {
+            const uint64_t req[MALI_SYNC_REQ_COUNT] = {q->seq, 0};
+            MALI_PER_ARCH(cmd_tls_retire)(cmd, req, MALI_SYNC_REQ_COUNT);
+         }
       }
 
       /* Binary semaphore waits consume the payload; signals are pending on
@@ -1277,72 +1377,55 @@ MALI_PER_ARCH(queue_submit)(struct vk_queue *vkq, struct vk_queue_submit *submit
    return result;
 }
 
-/* ---------------------------------------------------------------------- */
-/* vkQueueSubmit: what the job manager cannot submit, refused up front    */
+/*
+ * The index of the first command buffer of the submission that an earlier
+ * one repeats, 0 if none does. Only a command buffer that may run again
+ * (not ONE_TIME_SUBMIT) can be repeated.
+ */
+static uint32_t
+first_repeat(const struct vk_queue_submit *submit)
+{
+   for (uint32_t c = 1; c < submit->command_buffer_count; c++) {
+      const struct mali_cmd_buffer *cmd =
+         container_of(submit->command_buffers[c], struct mali_cmd_buffer, vk);
+      if (!cmd->jm.resubmit)
+         continue;
+      for (uint32_t d = 0; d < c; d++) {
+         if (submit->command_buffers[d] == submit->command_buffers[c])
+            return c;
+      }
+   }
+   return 0;
+}
 
 /*
- * A command buffer may not appear twice in one submission: one job chain
- * cannot run it twice at once (prepare_command_buffers waits for a command
- * buffer's *earlier submissions*, not for the earlier occurrence in the
- * same one). The check lives here rather than in prepare_command_buffers
- * because with a timeline semaphore type the device runs in Mesa's emulated
- * timeline mode: vkQueueSubmit defers the submission and the queue hands it
- * to MALI_PER_ARCH(queue_submit) on the flush at the end of the same call
- * (vk_queue.c), where an error is fatal and sets the device lost. This one
- * is the application's to see.
+ * A command buffer twice in one submission: SIMULTANEOUS_USE in one
+ * VkSubmitInfo, or the same command buffer in two that the runtime merged
+ * into one submission. One job chain cannot run twice at once, so the
+ * submission is split before the repeat: the first part takes the waits,
+ * the rest the signals, and the second run waits for the first as a
+ * resubmitted command buffer does (prepare_command_buffers).
  */
-static VkResult
-check_repeated_command_buffer(struct vk_queue *queue, uint32_t count,
-                              const VkCommandBuffer *command_buffers)
+VkResult
+MALI_PER_ARCH(queue_submit)(struct vk_queue *vkq, struct vk_queue_submit *submit)
 {
-   for (uint32_t i = 0; i < count; i++) {
-      for (uint32_t j = 0; j < i; j++) {
-         if (command_buffers[i] == command_buffers[j])
-            return vk_errorf(queue, VK_ERROR_FEATURE_NOT_PRESENT,
-                             "a command buffer twice in one submission (SIMULTANEOUS_USE) "
-                             "is not supported on the job manager");
-      }
-   }
-   return VK_SUCCESS;
-}
+   const uint32_t split = first_repeat(submit);
+   if (likely(!split))
+      return submit_part(vkq, submit);
 
-VKAPI_ATTR VkResult VKAPI_CALL
-MALI_PER_ARCH(QueueSubmit)(VkQueue _queue, uint32_t submitCount,
-                           const VkSubmitInfo *pSubmits, VkFence fence)
-{
-   VK_FROM_HANDLE(vk_queue, queue, _queue);
-   for (uint32_t i = 0; i < submitCount; i++) {
-      const VkResult result =
-         check_repeated_command_buffer(queue, pSubmits[i].commandBufferCount,
-                                       pSubmits[i].pCommandBuffers);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-   return vk_common_QueueSubmit(_queue, submitCount, pSubmits, fence);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-MALI_PER_ARCH(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
-                            const VkSubmitInfo2 *pSubmits, VkFence fence)
-{
-   VK_FROM_HANDLE(vk_queue, queue, _queue);
-   VkCommandBuffer command_buffers[8];
-   for (uint32_t i = 0; i < submitCount; i++) {
-      const uint32_t count = pSubmits[i].commandBufferInfoCount;
-      if (count > ARRAY_SIZE(command_buffers)) {
-         /* The submissions we accept are a handful of buffers; a larger one
-          * goes through unchecked (the check in prepare_command_buffers
-          * still refuses the repeat, as a fatal error). */
-         continue;
-      }
-      for (uint32_t c = 0; c < count; c++)
-         command_buffers[c] = pSubmits[i].pCommandBufferInfos[c].commandBuffer;
-      const VkResult result =
-         check_repeated_command_buffer(queue, count, command_buffers);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-   return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, fence);
+   struct vk_queue_submit head = *submit;
+   head.command_buffer_count = split;
+   head.signal_count = 0;
+   head.signals = NULL;
+   const VkResult result = submit_part(vkq, &head);
+   if (result != VK_SUCCESS)
+      return result;
+   struct vk_queue_submit tail = *submit;
+   tail.wait_count = 0;
+   tail.waits = NULL;
+   tail.command_buffer_count -= split;
+   tail.command_buffers += split;
+   return MALI_PER_ARCH(queue_submit)(vkq, &tail);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1371,6 +1454,16 @@ MALI_PER_ARCH(device_init)(struct mali_device *dev)
    mali_jm_heap_init(jd);
 #if PAN_ARCH < 9
    list_inithead(&jd->idraw_arenas);
+   /* What null descriptors are written as, for a device that may write
+    * them. */
+   VkResult result =
+      dev->vk.enabled_features.nullDescriptor ? mali_v7_null_descs_init(dev) : VK_SUCCESS;
+   if (result != VK_SUCCESS) {
+      mali_jm_heap_finish(jd);
+      vk_free(&dev->vk.alloc, b);
+      vk_free(&dev->vk.alloc, jd);
+      return result;
+   }
 #endif
 
    dev->jm = jd;
@@ -1396,6 +1489,7 @@ MALI_PER_ARCH(device_finish)(struct mali_device *dev)
 #if PAN_ARCH < 9
    mali_v7_desc_finish(dev);
    mali_v7_idraw_arenas_finish(dev);
+   mali_v7_null_descs_finish(dev);
 #endif
 
    dev->vk.check_status = NULL;
@@ -1463,6 +1557,12 @@ MALI_PER_ARCH(queue_init)(struct mali_device *dev, struct mali_queue *queue)
    if (!q)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    q->dev = dev;
+   if (mali_measure_overlap()) {
+      q->ovl_log = vk_zalloc(&dev->vk.alloc, sizeof(*q->ovl_log), 8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (q->ovl_log)
+         mesa_logi("malisx2: measurement: overlap windows in the log");
+   }
 
    pthread_mutex_lock(&dev->lock);
    jd->queue = q;
@@ -1485,5 +1585,6 @@ MALI_PER_ARCH(queue_finish)(struct mali_device *dev, struct mali_queue *queue)
    pthread_mutex_unlock(&dev->lock);
    queue->jm = NULL;
    queue->fe = NULL;
+   vk_free(&dev->vk.alloc, q->ovl_log);
    vk_free(&dev->vk.alloc, q);
 }

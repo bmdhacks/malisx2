@@ -106,6 +106,9 @@ mali_CreateDescriptorSetLayout(VkDevice _device,
    layout->flags = pCreateInfo->flags;
    layout->bindings = blayouts;
    layout->binding_count = binding_count;
+   unsigned size_count = 0;
+   for (unsigned i = 0; i < MALI_STATIC_SSBO_COUNT; ++i)
+      layout->ssbo_size_slots[i] = UINT32_MAX;
 
    uint32_t desc_idx = 0, dyn_idx = 0, dyn_ubos = 0, dyn_ssbos_count = 0;
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
@@ -163,6 +166,9 @@ mali_CreateDescriptorSetLayout(VkDevice _device,
          dyn_idx += bl->desc_count;
       } else {
          bl->desc_idx = desc_idx;
+         if (bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && bl->desc_count == 1 &&
+             !layout->flags && !bl->flags && size_count < MALI_STATIC_SSBO_COUNT)
+            layout->ssbo_size_slots[size_count++] = desc_idx;
          desc_idx += mali_desc_stride(bl) * bl->desc_count;
       }
    }

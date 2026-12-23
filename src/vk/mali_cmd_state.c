@@ -15,12 +15,17 @@
 
 #include "vk_buffer.h"
 #include "vk_command_pool.h"
+#include "vk_common_entrypoints.h"
 #include "vk_descriptor_update_template.h"
+#include "vk_log.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
 
 #include "mali_arch.h"
 #include "mali_memory.h"
+#if PAN_ARCH >= 10
+#include "mali_queue.h"
+#endif
 
 /* ---------------------------------------------------------------------- */
 /* Binding                                                                 */
@@ -206,38 +211,12 @@ MALI_PER_ARCH(CmdBindIndexBuffer2KHR)(VkCommandBuffer commandBuffer, VkBuffer bu
 /* ---------------------------------------------------------------------- */
 /* FAU                                                                     */
 
-/* The FAU block of s (total words) at out, whose GPU address is self.
- * Inlined into cmd_gfx_fau, which every draw runs. */
+/* The dynamic offsets of s's FAU block, after its sysvals, push constants,
+ * constants and pushed uniform-buffer words. */
 static ALWAYS_INLINE void
-gfx_fau_fill(const struct mali_shader *s, uint32_t total, const void *sysvals, const void *push,
-             uint32_t push_size, const struct mali_desc_state *desc, uint64_t self, void *out)
+gfx_fau_fill_dyn_offsets(const struct mali_shader *s, uint32_t total,
+                         const struct mali_desc_state *desc, uint64_t *tmp)
 {
-   /* The sysval words the shader reads, with the block's own address in
-    * common.push_uniforms, then its push-constant words (zero past the
-    * end of push). Read in place: this runs twice a draw. */
-   const unsigned push_uniforms_word =
-      offsetof(struct mali_graphics_sysvals, common.push_uniforms) / MALI_FAU_WORD_SIZE;
-   uint64_t tmp[MALI_FAU_WORD_COUNT];
-   unsigned n = 0, w;
-   BITSET_FOREACH_SET(w, s->fau.used_sysvals, MALI_MAX_SYSVAL_FAUS) {
-      tmp[n++] = w == push_uniforms_word ?
-                    self :
-                    mali_sysval_word(sysvals, sizeof(struct mali_graphics_sysvals), w);
-   }
-   const uint32_t push_len = MIN2(push_size, MALI_MAX_PUSH_CONST_FAUS * MALI_FAU_WORD_SIZE);
-   BITSET_FOREACH_SET(w, s->fau.used_push_consts, MALI_MAX_PUSH_CONST_FAUS) {
-      uint64_t v = 0;
-      const uint32_t off = w * MALI_FAU_WORD_SIZE;
-      if (off < push_len)
-         memcpy(&v, (const uint8_t *)push + off, MIN2(push_len - off, sizeof(v)));
-      tmp[n++] = v;
-   }
-   n += mali_shader_fau_consts(&s->fau, &tmp[n]);
-   /* Pushed uniform-buffer words: zero here, copied in by the GPU
-    * (mali_shader.h struct mali_shader_fau). */
-   assert(!s->fau.ubo_push_count || n == s->fau.ubo_push_start);
-   for (unsigned i = n; i < total; i++)
-      tmp[i] = 0;
 #if PAN_ARCH >= 9
    /* The dynamic offsets the shader adds to its uniform buffer loads
     * (mali_shader.c lower_dyn_ubo_offsets), two to a word. */
@@ -255,7 +234,15 @@ gfx_fau_fill(const struct mali_shader *s, uint32_t total, const void *sysvals, c
       memcpy(&tmp[s->fau.dyn_off_start], offs, k * sizeof(offs[0]));
    }
 #endif
+}
 
+/* The block's last words: the dynamic offsets, then the shader's
+ * immediates over whatever they share a word with. */
+static ALWAYS_INLINE void
+gfx_fau_fill_tail(const struct mali_shader *s, uint32_t total, const struct mali_desc_state *desc,
+                  uint64_t *tmp)
+{
+   gfx_fau_fill_dyn_offsets(s, total, desc, tmp);
    pan_fau_foreach_imm(&s->info.fau, i) {
       bool hi = i & 1;
       unsigned idx = i / 2;
@@ -263,8 +250,106 @@ gfx_fau_fill(const struct mali_shader *s, uint32_t total, const void *sysvals, c
       tmp[idx] = (tmp[idx] & ((uint64_t)UINT32_MAX << (32 * !hi))) |
                  ((uint64_t)s->info.fau.words[i].constant << (32 * hi));
    }
+}
+
+/* The sysval word of the block's own address (common.push_uniforms). */
+#define FAU_PUSH_UNIFORMS_WORD                                                 \
+   (offsetof(struct mali_graphics_sysvals, common.push_uniforms) / MALI_FAU_WORD_SIZE)
+
+/* The FAU block of s (total words) at out, whose GPU address is self.
+ * Inlined into cmd_gfx_fau, which every draw runs. */
+static ALWAYS_INLINE void
+gfx_fau_fill(const struct mali_shader *s, uint32_t total, const void *sysvals, const void *push,
+             uint32_t push_size, const struct mali_desc_state *desc, uint64_t self, void *out)
+{
+   /* The sysval words the shader reads, with the block's own address in
+    * common.push_uniforms, then its push-constant words (zero past the
+    * end of push). Read in place: this runs twice a draw. */
+   uint64_t tmp[MALI_FAU_WORD_COUNT];
+   unsigned n = 0, w;
+   BITSET_FOREACH_SET(w, s->fau.used_sysvals, MALI_MAX_SYSVAL_FAUS) {
+      tmp[n++] = w == FAU_PUSH_UNIFORMS_WORD ?
+                    self :
+                    mali_sysval_word(sysvals, sizeof(struct mali_graphics_sysvals), w);
+   }
+   const uint32_t push_len = MIN2(push_size, MALI_MAX_PUSH_CONST_FAUS * MALI_FAU_WORD_SIZE);
+   BITSET_FOREACH_SET(w, s->fau.used_push_consts, MALI_MAX_PUSH_CONST_FAUS) {
+      uint64_t v = 0;
+      const uint32_t off = w * MALI_FAU_WORD_SIZE;
+      if (off < push_len)
+         memcpy(&v, (const uint8_t *)push + off, MIN2(push_len - off, sizeof(v)));
+      tmp[n++] = v;
+   }
+   n += mali_shader_fau_consts(&s->fau, &tmp[n]);
+   /* Pushed uniform-buffer words: zero here, copied in by the GPU
+    * (mali_shader.h struct mali_shader_fau). */
+   assert(!s->fau.ubo_push_count || n == s->fau.ubo_push_start);
+   for (unsigned i = n; i < total; i++)
+      tmp[i] = 0;
+   gfx_fau_fill_tail(s, total, desc, tmp);
 
    memcpy(out, tmp, total * sizeof(tmp[0]));
+}
+
+/*
+ * The same block inside vkCmdDrawRunARMSX2 (struct mali_draw_run_cache):
+ * the shader's block as first built in the run, with every sysval word
+ * read again from this draw's sysvals and the tail written again. The
+ * push-constant, constant and pushed uniform-buffer words are the first
+ * build's: no command of a run changes the push constants. False when the
+ * run has no room for another shader; the caller then builds in full.
+ */
+static bool
+run_fau_fill(struct mali_draw_run_cache *run, const struct mali_shader *s, uint32_t total,
+             const void *sysvals, const void *push, uint32_t push_size,
+             const struct mali_desc_state *desc, uint64_t self, void *out)
+{
+   struct mali_draw_run_fau *f = NULL;
+   for (uint32_t i = 0; i < run->fau_count; i++) {
+      if (run->fau[i].s == s) {
+         f = &run->fau[i];
+         break;
+      }
+   }
+   if (!f) {
+      unsigned imms = 0;
+      pan_fau_foreach_imm(&s->info.fau, i)
+         imms++;
+      if (run->fau_count == MALI_DRAW_RUN_FAUS || imms > MALI_DRAW_RUN_IMMS)
+         return false;
+      f = &run->fau[run->fau_count++];
+      f->s = s;
+      f->sysval_count = 0;
+      unsigned w;
+      BITSET_FOREACH_SET(w, s->fau.used_sysvals, MALI_MAX_SYSVAL_FAUS)
+         f->sysval_word[f->sysval_count++] = w;
+      f->imm_count = 0;
+      pan_fau_foreach_imm(&s->info.fau, i) {
+         f->imm_half[f->imm_count] = i;
+         f->imm_value[f->imm_count] = s->info.fau.words[i].constant;
+         f->imm_count++;
+      }
+      gfx_fau_fill(s, total, sysvals, push, push_size, desc, self, f->words);
+      memcpy(out, f->words, total * sizeof(f->words[0]));
+      return true;
+   }
+
+   uint64_t tmp[MALI_FAU_WORD_COUNT];
+   memcpy(tmp, f->words, total * sizeof(tmp[0]));
+   for (uint32_t i = 0; i < f->sysval_count; i++) {
+      const unsigned w = f->sysval_word[i];
+      tmp[i] =
+         w == FAU_PUSH_UNIFORMS_WORD ?
+            self :
+            mali_sysval_word(sysvals, sizeof(struct mali_graphics_sysvals), w);
+   }
+   gfx_fau_fill_dyn_offsets(s, total, desc, tmp);
+   for (uint32_t i = 0; i < f->imm_count; i++) {
+      const unsigned h = f->imm_half[i];
+      memcpy((uint32_t *)&tmp[h / 2] + (h & 1), &f->imm_value[i], sizeof(uint32_t));
+   }
+   memcpy(out, tmp, total * sizeof(tmp[0]));
+   return true;
 }
 
 uint64_t
@@ -278,6 +363,10 @@ MALI_PER_ARCH(cmd_gfx_fau)(struct mali_cmd_buffer *cmd, const struct mali_shader
    struct mali_ptr p = mali_cmd_alloc(cmd, total * 8, 16);
    if (!p.cpu)
       return 0;
+   if (unlikely(cmd->gfx.draw.run) && push == cmd->push_constants &&
+       run_fau_fill(cmd->gfx.draw.run, s, total, sysvals, push, push_size, &cmd->gfx.desc, p.gpu,
+                    p.cpu))
+      return p.gpu | ((uint64_t)total << 56);
    gfx_fau_fill(s, total, sysvals, push, push_size, &cmd->gfx.desc, p.gpu, p.cpu);
    return p.gpu | ((uint64_t)total << 56);
 }
@@ -295,59 +384,148 @@ MALI_PER_ARCH(gfx_fau_fill)(const struct mali_shader *s, const void *sysvals, co
 /* ---------------------------------------------------------------------- */
 /* Thread-local storage                                                    */
 
+/*
+ * Shader TLS buffers come from a device pool and belong to one command
+ * buffer at a time: from the pass or dispatch that first needs the size
+ * class until the command buffer is reset, or, for a ONE_TIME_SUBMIT one,
+ * until the work of the submit that ran it has finished
+ * (cmd_tls_retire). So jobs of different command buffers, which may run
+ * at the same time on different subqueues or queues, never share a stack
+ * buffer, and command buffers an application keeps without resetting them
+ * (RPCS3 keeps 512) hold none once their work is done: memory is bounded
+ * by the submits in flight and MALI_TLS_FREE_MAX spares per class.
+ */
+
+/* The queue has passed b's submit. */
+static bool
+tls_buf_done(struct mali_device *dev, const struct mali_tls_buf *b)
+{
+   return MALI_PER_ARCH(queue_reached)(dev, b->req);
+}
+
+/* With slab_lock held: b goes back to its class's free list, or to the
+ * kernel when the list is full. */
+static void
+tls_buf_put(struct mali_device *dev, struct mali_tls_buf *b)
+{
+   if (dev->tls_free_count[b->cls] < MALI_TLS_FREE_MAX) {
+      list_add(&b->link, &dev->tls_free[b->cls]);
+      dev->tls_free_count[b->cls]++;
+      return;
+   }
+   mali_kbase_free(dev->kbase, &b->bo);
+   free(b);
+}
+
+/* With slab_lock held: the retired buffers whose submits have finished go
+ * back to the free lists. */
+static void
+tls_reap(struct mali_device *dev)
+{
+   list_for_each_entry_safe(struct mali_tls_buf, b, &dev->tls_retired, link) {
+      if (!tls_buf_done(dev, b))
+         continue;
+      list_del(&b->link);
+      tls_buf_put(dev, b);
+   }
+}
+
+/* A buffer of class k for cmd, from the pool or the kernel. NULL on
+ * failure. Bytes: the stride for every thread slot of every core
+ * (pan_get_total_stack_size), with the slot count kbase says TLS must be
+ * allocated for (THREAD_TLS_ALLOC, or the thread count when that register
+ * reads 0: thread_props.tls_alloc, as Arm's driver sizes it) when it is
+ * the larger. */
+static struct mali_tls_buf *
+tls_buf_get(struct mali_device *dev, unsigned k)
+{
+   simple_mtx_lock(&dev->slab_lock);
+   if (list_is_empty(&dev->tls_free[k]) && !list_is_empty(&dev->tls_retired))
+      tls_reap(dev);
+   struct mali_tls_buf *b = NULL;
+   if (!list_is_empty(&dev->tls_free[k])) {
+      b = list_first_entry(&dev->tls_free[k], struct mali_tls_buf, link);
+      list_del(&b->link);
+      dev->tls_free_count[k]--;
+   }
+   simple_mtx_unlock(&dev->slab_lock);
+   if (b)
+      return b;
+
+   b = calloc(1, sizeof(*b));
+   if (!b)
+      return NULL;
+   const struct mali_kbase_gpu_props *props = &dev->kbase->props;
+   const struct mali_thread_props tp = mali_thread_props(dev);
+   /* The hardware indexes the buffer by TLS thread slot, and
+    * THREAD_TLS_ALLOC (the slot count per core) may be larger than the
+    * thread count, which it rounds up to a power of two. The kernel
+    * reports 0 when the register does not exist; the thread count is then
+    * the slot count (Mesa and kbase both fall back the same way). */
+   const unsigned slots =
+      MAX3(tp.max_threads_per_core, props->tls_alloc, props->thread_tls_alloc);
+   /* TLS memory: GPU group 9. */
+   const struct mali_kbase_alloc_info ai = {
+      .size = (uint64_t)(16u << k) * slots * tp.core_id_range,
+      .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_TLS),
+      .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL_TLS,
+   };
+   if (mali_kbase_alloc(dev->kbase, &ai, &b->bo) != MALI_KBASE_SUCCESS) {
+      free(b);
+      return NULL;
+   }
+   b->cls = k;
+   return b;
+}
+
 uint64_t
 MALI_PER_ARCH(cmd_tls_buffer)(struct mali_cmd_buffer *cmd, uint32_t tls_size)
 {
-   struct mali_device *dev = cmd->dev;
-   const struct mali_thread_props tp = mali_thread_props(dev);
-
-   /* Per thread: the next power of two of the size, at least 16 bytes; for
-    * every thread slot of every core (pan_get_total_stack_size). */
+   /* Per thread: the next power of two of the size, at least 16 bytes. */
    unsigned per_thread = util_next_power_of_two(ALIGN_POT(tls_size, 16));
-#if PAN_ARCH >= 10
-   const unsigned slots = tp.max_threads_per_core;
-#else
-   /* On the job manager the hardware indexes the buffer by TLS thread
-    * slot, and THREAD_TLS_ALLOC (the slot count per core) may be larger
-    * than the thread count, which it rounds up to a power of two. The
-    * kernel reports 0 when the register does not exist; the thread count
-    * is then the slot count (Mesa and kbase both fall back the same way). */
-   const unsigned slots = MAX2(dev->kbase->props.thread_tls_alloc, tp.max_threads_per_core);
-#endif
    if (per_thread > cmd->tls.size) {
-      uint64_t total = (uint64_t)per_thread * slots * tp.core_id_range;
-      /* A free buffer of the device large enough, the smallest such. */
-      struct mali_cmd_slab *s = NULL;
-      simple_mtx_lock(&dev->slab_lock);
-      list_for_each_entry(struct mali_cmd_slab, f, &dev->free_tls_slabs, link) {
-         if (f->bo.size >= total && (!s || f->bo.size < s->bo.size))
-            s = f;
+      /* A buffer of this size class of the command buffer's own. Every
+       * job that uses it gives its stride (mali_cmd_tls_size_field). A
+       * command buffer whose need grows takes the next class's buffer for
+       * its later jobs and keeps the smaller one for the earlier ones. */
+      const unsigned k = util_logbase2(per_thread / 16);
+      assert(k < MALI_TLS_CLASSES);
+      struct mali_tls_buf *b = tls_buf_get(cmd->dev, k);
+      if (!b) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return 0;
       }
-      if (s) {
-         list_del(&s->link);
-         dev->free_tls_slab_count--;
-      }
-      simple_mtx_unlock(&dev->slab_lock);
-      if (!s) {
-         /* TLS memory: GPU group 9. */
-         s = calloc(1, sizeof(*s));
-         const struct mali_kbase_alloc_info ai = {
-            .size = total,
-            .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_TLS),
-            .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL_TLS,
-         };
-         if (!s || mali_kbase_alloc(dev->kbase, &ai, &s->bo) != MALI_KBASE_SUCCESS) {
-            free(s);
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            return 0;
-         }
-         s->tls = true;
-      }
-      list_addtail(&s->link, &cmd->slabs);
+      list_addtail(&b->link, &cmd->tls_bufs);
       cmd->tls.size = per_thread;
-      cmd->tls.gpu = s->bo.gpu_va;
+      cmd->tls.gpu = b->bo.gpu_va;
    }
    return cmd->tls.gpu;
+}
+
+void
+MALI_PER_ARCH(cmd_tls_release)(struct mali_cmd_buffer *cmd)
+{
+   struct mali_device *dev = cmd->dev;
+   simple_mtx_lock(&dev->slab_lock);
+   list_for_each_entry_safe(struct mali_tls_buf, b, &cmd->tls_bufs, link) {
+      list_del(&b->link);
+      tls_buf_put(dev, b);
+   }
+   simple_mtx_unlock(&dev->slab_lock);
+}
+
+void
+MALI_PER_ARCH(cmd_tls_retire)(struct mali_cmd_buffer *cmd, const uint64_t *req, unsigned n)
+{
+   struct mali_device *dev = cmd->dev;
+   simple_mtx_lock(&dev->slab_lock);
+   list_for_each_entry_safe(struct mali_tls_buf, b, &cmd->tls_bufs, link) {
+      memset(b->req, 0, sizeof(b->req));
+      memcpy(b->req, req, MIN2(n, ARRAY_SIZE(b->req)) * sizeof(*req));
+      list_del(&b->link);
+      list_addtail(&b->link, &dev->tls_retired);
+   }
+   simple_mtx_unlock(&dev->slab_lock);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -577,6 +755,7 @@ push_begin(struct mali_cmd_buffer *cmd, struct mali_desc_state *st, unsigned sha
       set->gpu = 0;
    }
    set->layout = layout;
+   set->v7_null = cmd->dev->v7_null;
    set->desc_count = layout->desc_count;   /* push layouts have no variable count */
    set->variable_count = 0;
    st->sets[idx] = set;
@@ -717,3 +896,180 @@ MALI_PER_ARCH(CmdPushConstants2KHR)(VkCommandBuffer commandBuffer,
    memcpy(cmd->push_constants + info->offset, info->pValues, info->size);
    cmd->gfx.draw.dirty |= MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU;
 }
+
+#if PAN_ARCH >= 9
+/* ---------------------------------------------------------------------- */
+/* vkCmdDrawRunARMSX2                                                      */
+
+/*
+ * malisx2's own command (the contract is in mali_vk.h). Each group goes
+ * through the functions its ordinary calls reach, without the calls that
+ * would change nothing:
+ *
+ *  - the pipeline is bound at the run's first group and when it differs
+ *    from the group before (a bind of the bound pipeline copies its static
+ *    state again, which nothing in a run changes);
+ *  - scissor and blend constants go to the runtime's setters, which mark
+ *    a value dirty only when it changed;
+ *  - set 0 is bound when the set or one of its offsets differs from the
+ *    bound one (such a bind marks nothing dirty);
+ *  - set 1 is pushed with the bindings of the group's tex_mask whose view,
+ *    or sampler where the binding has one, differs from what the run last
+ *    pushed there, or that the run has not pushed yet; the other bindings
+ *    carry over from that push, as in an ordinary push of fewer bindings.
+ *    What set 1 held before the call is not known here, so the run's first
+ *    push writes all of its group's bindings.
+ *
+ * So a run records, byte for byte, what an application makes with the
+ * ordinary calls when it skips the redundant ones as above, and saves the
+ * calls themselves, their handle lookups and the application's own
+ * bookkeeping of what is bound.
+ */
+VKAPI_ATTR void VKAPI_CALL
+MALI_PER_ARCH(CmdDrawRunARMSX2)(VkCommandBuffer commandBuffer, const struct mali_draw_run *run)
+{
+   VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   if (!run || run->size != sizeof(*run) || run->abi != MALI_DRAW_RUN_ABI) {
+      vk_logw(VK_LOG_OBJS(cmd), "malisx2: vkCmdDrawRunARMSX2: a run of another size or abi");
+      return;
+   }
+   if (!run->group_count)
+      return;
+
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, run->layout);
+   VK_FROM_HANDLE(mali_descriptor_set, set0, run->set0);
+   if (layout->set_count < 2 || !layout->set_layouts[0] || !layout->set_layouts[1]) {
+      vk_logw(VK_LOG_OBJS(cmd), "malisx2: vkCmdDrawRunARMSX2: the layout lacks set 0 or set 1");
+      return;
+   }
+   const struct mali_descriptor_set_layout *sl0 =
+      mali_descriptor_set_layout(layout->set_layouts[0]);
+   const struct mali_descriptor_set_layout *sl1 =
+      mali_descriptor_set_layout(layout->set_layouts[1]);
+   /* What a bind of set 0 reads its dynamic buffer count from
+    * (bound_set_layout). */
+   const uint32_t dyn_count = set0 ? set0->layout->dyn_buf_count : sl0->dyn_buf_count;
+   const uint32_t bindings = sl1->binding_count < 32 ? BITFIELD_MASK(sl1->binding_count) : ~0u;
+   /* Bindings whose sampler is part of what a push writes. */
+   uint32_t sampled = 0;
+   for (uint32_t b = 0; b < MIN2(sl1->binding_count, 32); b++) {
+      if (sl1->bindings[b].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+         sampled |= BITFIELD_BIT(b);
+   }
+
+   struct mali_desc_state *st = &cmd->gfx.desc;
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct mali_graphics_pipeline *bound = NULL;
+   struct mali_draw_run_cache run_cache;
+   run_cache.fau_count = 0;
+   d->run = &run_cache;
+   /* What this run last pushed to each binding of set 1. */
+   VkImageView views[32];
+   VkSampler samplers[32];
+   uint32_t pushed = 0;
+
+   for (uint32_t i = 0; i < run->group_count; i++) {
+      const struct mali_draw_run_group *g = &run->groups[i];
+      const struct mali_draw_run_state *s = &run->states[g->state];
+
+      VK_FROM_HANDLE(vk_pipeline, pipeline, s->pipeline);
+      struct mali_graphics_pipeline *p = mali_graphics_pipeline(pipeline);
+      if (p != bound) {
+         MALI_PER_ARCH(cmd_bind_graphics)(cmd, p);
+         bound = p;
+      }
+
+      /* vkCmdSetScissor and vkCmdSetBlendConstants as the runtime has
+       * them: the value, and its set and dirty bits when it changed. */
+      if (!BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS) ||
+          memcmp(&dyn->vp.scissors[0], &g->scissor, sizeof(g->scissor))) {
+         dyn->vp.scissors[0] = g->scissor;
+         BITSET_SET(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS);
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+      }
+      const float bc[4] = {g->blend_constant, g->blend_constant, g->blend_constant,
+                           g->blend_constant};
+      if (!BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
+          memcmp(dyn->cb.blend_constants, bc, sizeof(bc))) {
+         memcpy(dyn->cb.blend_constants, bc, sizeof(bc));
+         BITSET_SET(dyn->set, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+      }
+
+      /* Set 0: a bind of another set goes through vkCmdBindDescriptorSets;
+       * new offsets of the bound one are what that bind does with them
+       * (gfx_note_bind, then the offsets stored). */
+      if (!set0 || st->sets[0] != set0) {
+         MALI_PER_ARCH(CmdBindDescriptorSets)(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                              run->layout, 0, 1, &run->set0, 2, g->dyn_offset);
+      } else {
+         uint32_t changed = 0;
+         for (uint32_t k = 0; k < dyn_count; k++) {
+            const uint32_t off = k < 2 ? g->dyn_offset[k] : 0;
+            if (st->dyn_offsets[0][k] != off) {
+               changed |= BITFIELD_BIT(k);
+               st->dyn_offsets[0][k] = off;
+            }
+         }
+         if (changed) {
+            for (unsigned s = 0; s < 2; s++) {
+               d->dynoff_srt[s][0] |= changed;
+               d->dynoff_fau[s][0] |= changed;
+            }
+            d->dynoff_pending = MALI_GFX_DYNOFF_VS_SRT | MALI_GFX_DYNOFF_FS_SRT |
+                                MALI_GFX_DYNOFF_VS_FAU | MALI_GFX_DYNOFF_FS_FAU;
+         }
+      }
+
+      /* The group's textures are in binding order, one for each bit of
+       * tex_mask. */
+      const struct mali_draw_run_texture *tex = &run->textures[g->tex_first];
+      uint32_t write = 0;
+      unsigned k = 0;
+      u_foreach_bit(b, s->tex_mask) {
+         const uint32_t bit = BITFIELD_BIT(b);
+         if ((bindings & bit) &&
+             (!(pushed & bit) || views[b] != tex[k].view ||
+              ((sampled & bit) && samplers[b] != tex[k].sampler))) {
+            write |= bit;
+            views[b] = tex[k].view;
+            samplers[b] = tex[k].sampler;
+         }
+         k++;
+      }
+      if (write) {
+         VkDescriptorImageInfo info[32];
+         VkWriteDescriptorSet w[32];
+         unsigned n = 0;
+         u_foreach_bit(b, write) {
+            info[n] = (VkDescriptorImageInfo){
+               .sampler = samplers[b],
+               .imageView = views[b],
+               .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            };
+            w[n] = (VkWriteDescriptorSet){
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstBinding = b,
+               .descriptorCount = 1,
+               .descriptorType = sl1->bindings[b].type,
+               .pImageInfo = &info[n],
+            };
+            n++;
+         }
+         d->vs_sets_dirty |= BITFIELD_BIT(1);
+         d->fs_sets_dirty |= BITFIELD_BIT(1);
+         struct push_target t;
+         if (!push_begin(cmd, st, MALI_PUSH_SHADOW_GFX, sl1, 1, &t))
+            break;
+         MALI_PER_ARCH(descriptor_set_write)(t.set, n, w);
+         push_end(&t);
+         pushed |= write;
+      }
+
+      MALI_PER_ARCH(CmdDrawIndexed)(commandBuffer, g->index_count, 1, g->first_index,
+                                    g->vertex_offset, 0);
+   }
+   d->run = NULL;
+}
+#endif

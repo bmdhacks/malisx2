@@ -178,7 +178,9 @@ mali_device_set_lost(struct mali_device *dev, const char *fmt, ...)
 }
 
 /* Frees the device's cached command-buffer slabs (both back halves fill
- * dev->free_slabs) and the command-stream back half's WLS and TLS slabs. */
+ * dev->free_slabs), the command-stream back half's WLS slabs and the TLS
+ * buffers no command buffer owns (the queue is idle: retired ones are
+ * done). */
 static void
 cmd_slabs_finish(struct mali_device *dev)
 {
@@ -194,12 +196,16 @@ cmd_slabs_finish(struct mali_device *dev)
       free(s);
    }
    dev->free_wls_slab_count = 0;
-   list_for_each_entry_safe(struct mali_cmd_slab, s, &dev->free_tls_slabs, link) {
-      list_del(&s->link);
-      mali_kbase_free(dev->kbase, &s->bo);
-      free(s);
+   for (unsigned k = 0; k <= MALI_TLS_CLASSES; k++) {
+      struct list_head *l = k < MALI_TLS_CLASSES ? &dev->tls_free[k] : &dev->tls_retired;
+      list_for_each_entry_safe(struct mali_tls_buf, b, l, link) {
+         list_del(&b->link);
+         mali_kbase_free(dev->kbase, &b->bo);
+         free(b);
+      }
+      if (k < MALI_TLS_CLASSES)
+         dev->tls_free_count[k] = 0;
    }
-   dev->free_tls_slab_count = 0;
 }
 
 /*
@@ -216,7 +222,9 @@ device_fe_state_init(struct mali_device *dev)
    simple_mtx_init(&dev->slab_lock, mtx_plain);
    list_inithead(&dev->free_slabs);
    list_inithead(&dev->free_wls_slabs);
-   list_inithead(&dev->free_tls_slabs);
+   for (unsigned k = 0; k < MALI_TLS_CLASSES; k++)
+      list_inithead(&dev->tls_free[k]);
+   list_inithead(&dev->tls_retired);
    simple_mtx_init(&dev->meta_lock, mtx_plain);
    mtx_init(&dev->meta_mtx, mtx_plain);
    cnd_init(&dev->meta_cond);
@@ -421,6 +429,22 @@ mali_GetDeviceProcAddr(VkDevice _device, const char *pName)
       const struct mali_physical_device *pdev =
          container_of(device->physical, struct mali_physical_device, vk);
       return pdev->arch == 7 ? (PFN_vkVoidFunction)mali_v7_CmdSetDepthCullBelowMALISX2 : NULL;
+   }
+   if (device && pName && !strcmp(pName, "vkCmdDrawRunARMSX2")) {
+      const struct mali_physical_device *pdev =
+         container_of(device->physical, struct mali_physical_device, vk);
+      switch (pdev->arch) {
+      case 9:
+         return (PFN_vkVoidFunction)mali_v9_CmdDrawRunARMSX2;
+      case 10:
+         return (PFN_vkVoidFunction)mali_v10_CmdDrawRunARMSX2;
+      case 11:
+         return (PFN_vkVoidFunction)mali_v11_CmdDrawRunARMSX2;
+      case 12:
+         return (PFN_vkVoidFunction)mali_v12_CmdDrawRunARMSX2;
+      default:
+         return NULL;
+      }
    }
    return vk_device_get_proc_addr(device, pName);
 }

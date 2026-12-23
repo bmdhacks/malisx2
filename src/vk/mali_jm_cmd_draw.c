@@ -56,11 +56,16 @@
  * Layered passes. Every layer has its own Tiler Context with layer offset
  * 0 (mali_jm_cmd_render.c). A primitive's layer is 0 unless the vertex
  * shader writes gl_Layer, which no v9 shader can: the device offers no
- * shader-output-layer feature and multiview is refused at compile time on
- * v9 (its tiler has no view mask). So a draw in a layered pass renders
- * into layer 0 only, as Vulkan says, and one job on layer 0's context is
- * the whole draw. The v11 back half runs one RUN_IDVS per 8-layer context
- * for the same result.
+ * shader-output-layer feature. So a draw in a layered pass renders into
+ * layer 0 only, as Vulkan says, and one job on layer 0's context is the
+ * whole draw. The v11 back half runs one RUN_IDVS per 8-layer context for
+ * the same result.
+ *
+ * Multiview. v9's tiler has no view mask, so a draw in a pass with a view
+ * mask is drawn once per view (draw_views), as panvk's job manager draws
+ * per layer: each job on its view's layer's context, with the view index
+ * in both stages' FAU blocks (gl_ViewIndex is a system value on v9,
+ * mali_shader.c). A pass without a view mask pays one test per draw call.
  */
 
 #include "mali_cmd_state.h"
@@ -273,14 +278,14 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
        * position only. */
       t->packet_stride = t->secondary ? bd->vary_size + 16 : 16;
       w[TW_ALLOC] = t->packet_stride | (t->secondary ? bd->vary_size : 0) << 16;
-      /* Lines: the line width. Points whose shader writes the size: the
-       * field is the size array pointer, not used when the sizes come in
-       * the vertex packets; 0, as Mesa writes, not a float's bits. Other
-       * points: 1.0. */
+      /* Lines: the line width, clamped to lineWidthRange (as on v10 and
+       * later). Points whose shader writes the size: the field is the size
+       * array pointer, not used when the sizes come in the vertex packets;
+       * 0, as Mesa writes, not a float's bits. Other points: 1.0. */
       if (t->prim0 & prim_point_size_array_mask())
          w[TW_PSIZE] = 0;
       else
-         w[TW_PSIZE] = fui(lines ? dyn->rs.line.width : 1.0f);
+         w[TW_PSIZE] = fui(lines ? CLAMP(dyn->rs.line.width, 1.0f, MALI_MAX_LINE_WIDTH) : 1.0f);
       tset64(&w[TW_VAR_ENV], ENV_SHADER, t->secondary ? spd_var : 0);
    }
    if (d->dirty & MALI_GFX_DIRTY_OQ) {
@@ -302,8 +307,8 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       w[TW_MAX_Z] = fui(MAX2(vp->minDepth, vp->maxDepth));
    }
    if (d->dirty & MALI_GFX_DIRTY_PASS) {
-      /* Layer 0's context (file comment). */
-      tset64(w, TW_TILER, r->tiler);
+      /* Layer 0's context, or the view's (file comment). */
+      tset64(w, TW_TILER, mali_jm_pass_tiler(r, d->view_index));
       tset64(fs_env, ENV_TSD, r->tsd);
       tset64(pos_env, ENV_TSD, r->tsd);
    }
@@ -349,7 +354,7 @@ copy_job(void *restrict dst, const void *restrict src)
 }
 
 /* The template as the next job of chain c. */
-static bool
+static ALWAYS_INLINE bool
 emit_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c)
 {
    struct mali_jm_draw_tmpl *t = &cmd->jm.draw;
@@ -359,11 +364,14 @@ emit_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c)
       job = mali_cmd_alloc(cmd, pan_size(MALLOC_VERTEX_JOB), 128);
       if (!job.cpu)
          return false;
-      const uint16_t index = ++c->index;
-      t->w[TW_HDR_TYPE_INDEX] = t->hdr4 | (uint32_t)index << 16;
-      t->w[TW_HDR_DEPS] = (uint32_t)c->tiler_dep << 16;   /* Dependency 2 */
+      /* Below UINT16_MAX (the test above): no truncation to 16 bits. */
+      const uint32_t index = c->index + 1u;
+      c->index = (uint16_t)index;
+      t->w[TW_HDR_TYPE_INDEX] = t->hdr4 | index << 16;
+      t->w[TW_HDR_DEPS] = (uint32_t)mali_jm_chain_dep2(c) << 16;
       copy_job(job.cpu, t->w);
-      mali_jm_chain_link(c, job, index, true);
+      mali_jm_chain_link(c, job);
+      mali_jm_chain_tiler(c, index, cmd->jm.overlap_n);
       if (unlikely(cmd->jm.resubmit))
          mali_jm_cmd_note_reset(cmd, job.cpu, NULL, 16);
    } else {
@@ -381,7 +389,33 @@ emit_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c)
    return true;
 }
 
-static void
+static ATTRIBUTE_NOINLINE void draw_slow(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di);
+
+/* An indexed draw whose indices run past the end of the bound index buffer
+ * range, with robust vertex input (robustBufferAccess or the pipeline's
+ * robustness; without it such a draw is not valid). The Malloc Vertex job
+ * has no index buffer size and the reads would fault: the draw takes the
+ * indices that are in the range, and one that starts past it draws
+ * nothing. */
+static void __attribute__((noinline))
+draw_clamped(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
+{
+   const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   const uint64_t first = (uint64_t)di->first_index * d->ib.index_size;
+   if (!d->ib.index_size || first >= d->ib.size)
+      return;
+   struct mali_draw_info c = *di;
+   c.count = (uint32_t)((d->ib.size - first) / d->ib.index_size);
+   draw_slow(cmd, &c);
+}
+
+/* Inlined, with emit_job, into vkCmdDraw, vkCmdDrawIndexed and draw_slow,
+ * which the rare paths (draw_views, draw_clamped) call. Left to itself GCC
+ * kept one copy of draw out of line for its four callers, and a direct
+ * draw paid about 15 instructions for the call and the spills around it.
+ * With draw inlined alone, emit_job went out of line and an indexed draw
+ * paid 12 more. */
+static ALWAYS_INLINE void
 draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 {
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
@@ -397,6 +431,11 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       return;
    if (mali_gfx_discards(cmd))
       return;
+   if (unlikely(d->pipeline->bind.robust_indices) && di->indexed &&
+       ((uint64_t)di->first_index + di->count) * d->ib.index_size > d->ib.size) {
+      draw_clamped(cmd, di);
+      return;
+   }
 
    if (!prepare_draw(cmd, di)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -440,6 +479,12 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    cmd->draws++;
 }
 
+static ATTRIBUTE_NOINLINE void
+draw_slow(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
+{
+   draw(cmd, di);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Indirect draws                                                          */
 
@@ -456,7 +501,7 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
  * shader's resource table, or makes the job a Null job when the draw draws
  * nothing or is past the draw count. The draw's job goes into the chain as
  * a Not Started job that depends on the patch job (Dependency 1), on the
- * tiler side as every Malloc Vertex job (Dependency 2 the previous one),
+ * tiler side as every Malloc Vertex job, in their run (mali_jm_chain_dep2),
  * and the patch job has Suppress Prefetch, so the job manager reads the
  * draw's job after the patch job is done.
  *
@@ -497,7 +542,8 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
    uint32_t *w = t->w;
    uint32_t *const pos_env = &w[TW_POS_ENV];
 
-   const struct mali_draw_info di = {.count = 1, .instance_count = 1, .indexed = call->indexed};
+   const struct mali_draw_info di = {
+      .count = 1, .instance_count = 1, .indexed = call->indexed, .draw_id = i};
    if (!prepare_draw(cmd, &di))
       goto oom;
    const struct mali_graphics_pipeline *p = d->pipeline;
@@ -515,12 +561,14 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
       .indexed = call->indexed,
       .index_shift = call->indexed ? util_logbase2(d->ib.index_size) : 0,
       .indices = call->indexed ? d->ib.addr : 0,
+      .index_elems = call->indexed ? (uint32_t)(d->ib.size / d->ib.index_size) : 0,
       .job = job.gpu,
    };
 
    /* The draw's own FAU block when the vertex shader reads first_vertex or
     * base_instance (built as for a draw with both 0; the patch job writes
-    * them), and the next draw builds another. */
+    * them), and the next draw builds another. A shader that reads draw_id
+    * gets its own block from prepare_draw, as each draw's index differs. */
    if (bd->vs_first_vertex || bd->vs_base_instance) {
       struct mali_graphics_sysvals sv;
       uint64_t v;
@@ -589,9 +637,10 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
    }
    const uint16_t index = ++c->index;
    w[TW_HDR_TYPE_INDEX] = (t->hdr4 & ~0xfeu) | (uint32_t)index << 16;   /* Not Started */
-   w[TW_HDR_DEPS] = patch | (uint32_t)c->tiler_dep << 16;
+   w[TW_HDR_DEPS] = patch | (uint32_t)mali_jm_chain_dep2(c) << 16;
    copy_job(job.cpu, w);
-   mali_jm_chain_link(c, job, index, true);
+   mali_jm_chain_link(c, job);
+   mali_jm_chain_tiler(c, index, cmd->jm.overlap_n);
    if (unlikely(cmd->jm.resubmit)) {
       mali_jm_cmd_note_reset(cmd, job.cpu, NULL, 16);
       mali_jm_cmd_note_reset(cmd, (uint8_t *)job.cpu + TW_VARRAY * 4, &w[TW_VARRAY], 12);
@@ -630,6 +679,47 @@ draw_indirect_call(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
       draw_indirect(cmd, call, i);
 }
 
+/* Multiview: draw (or the indirect call) once per view of the pass, with
+ * the view index and the view's layer's context (file comment). Every
+ * stage's FAU block is rebuilt for each view. */
+static void
+set_view(struct mali_gfx_draw_state *d, uint32_t view)
+{
+   d->view_index = view;
+   d->dirty |= MALI_GFX_DIRTY_PASS | MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU;
+}
+
+static ATTRIBUTE_NOINLINE void
+draw_views(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
+{
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   u_foreach_bit(view, cmd->gfx.render.desc.view_mask) {
+      set_view(d, view);
+      draw_slow(cmd, di);
+   }
+   set_view(d, 0);
+}
+
+static ATTRIBUTE_NOINLINE void
+draw_indirect_views(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
+{
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   u_foreach_bit(view, cmd->gfx.render.desc.view_mask) {
+      set_view(d, view);
+      draw_indirect_call(cmd, call);
+   }
+   set_view(d, 0);
+}
+
+static inline void
+draw_indirect_any(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
+{
+   if (unlikely(cmd->gfx.render.desc.view_mask))
+      draw_indirect_views(cmd, call);
+   else
+      draw_indirect_call(cmd, call);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer buffer,
                                VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
@@ -641,7 +731,7 @@ MALI_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer buffer,
       .stride = stride,
       .draws = drawCount,
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -656,7 +746,7 @@ MALI_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer, VkBuffer bu
       .draws = drawCount,
       .indexed = true,
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -674,7 +764,7 @@ MALI_PER_ARCH(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer, VkBuffer buff
       .draws = maxDrawCount,
       .count = vk_buffer_address(cbuf, countBufferOffset),
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -693,7 +783,7 @@ MALI_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer, VkBuff
       .count = vk_buffer_address(cbuf, countBufferOffset),
       .indexed = true,
    };
-   draw_indirect_call(cmd, &call);
+   draw_indirect_any(cmd, &call);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -707,7 +797,10 @@ MALI_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint
       .vertex_offset = (int32_t)firstVertex,
       .first_instance = firstInstance,
    };
-   draw(cmd, &di);
+   if (unlikely(cmd->gfx.render.desc.view_mask))
+      draw_views(cmd, &di);
+   else
+      draw(cmd, &di);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -724,5 +817,8 @@ MALI_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer, uint32_t indexCount
       .first_instance = firstInstance,
       .indexed = true,
    };
-   draw(cmd, &di);
+   if (unlikely(cmd->gfx.render.desc.view_mask))
+      draw_views(cmd, &di);
+   else
+      draw(cmd, &di);
 }

@@ -51,12 +51,15 @@ external_memory(const VkImageCreateInfo *info)
 /*
  * AFBC (lossless framebuffer compression) for the images whose memory
  * traffic is the GPU's own: colour and depth/stencil attachments. Kept to
- * what ARMSX2 creates (single-sampled 2D, one level, one layer) and to
- * images nothing reads or writes as raw bytes behind the GPU's back:
+ * single-sampled 2D images nothing reads or writes as raw bytes behind the
+ * GPU's back:
  *
  *  - no storage (shader image stores cannot write AFBC), no host transfer;
- *  - no mutable or block-compatible formats and no aliasing: views keep
- *    the plane's compression mode;
+ *  - no block-compatible formats, aliasing or disjoint planes; mutable
+ *    format images only when VK_KHR_image_format_list lists views whose
+ *    linear format and AFBC mode match the plane's;
+ *  - v10 and later may have multiple mip levels and array layers (v7 and
+ *    v9 keep one level and one layer);
  *  - every plane's format has an AFBC mode on this arch (not R32 formats,
  *    for one; v9 has no 16-bit-channel modes);
  *  - large enough for a header tile (panvk's threshold; smaller images
@@ -90,7 +93,29 @@ afbc_mode_on_arch(enum mali_afbc_mode mode, unsigned arch)
 }
 
 static bool
-can_use_afbc(const struct mali_image *image, const enum pipe_format *formats, unsigned arch)
+afbc_mutable_format_list_ok(const struct mali_image *image, const enum pipe_format *formats,
+                            const VkImageCreateInfo *info)
+{
+   if (image->plane_count != 1 || !info)
+      return false;
+   const VkImageFormatListCreateInfo *fmt_list =
+      vk_find_struct_const(info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (!fmt_list || fmt_list->viewFormatCount == 0)
+      return false;
+   const enum pipe_format base_linear = util_format_linear(formats[0]);
+   const enum mali_afbc_mode base_mode = mali_afbc_mode(formats[0]);
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      enum pipe_format pf = vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
+      if (pf == PIPE_FORMAT_NONE || util_format_linear(pf) != base_linear ||
+          mali_afbc_mode(pf) != base_mode)
+         return false;
+   }
+   return true;
+}
+
+static bool
+can_use_afbc(const struct mali_image *image, const enum pipe_format *formats, unsigned arch,
+             const VkImageCreateInfo *info)
 {
    const VkImageUsageFlags usage = image->vk.usage | image->vk.stencil_usage;
    if (!(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -98,14 +123,16 @@ can_use_afbc(const struct mali_image *image, const enum pipe_format *formats, un
       return false;
    if (usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
       return false;
-   if (image->vk.create_flags & (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-                                 VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+   if (image->vk.create_flags & (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
                                  VK_IMAGE_CREATE_ALIAS_BIT |
                                  VK_IMAGE_CREATE_DISJOINT_BIT))
       return false;
+   if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+       !afbc_mutable_format_list_ok(image, formats, info))
+      return false;
    if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.samples != 1 ||
-       image->vk.mip_levels != 1 || image->vk.array_layers != 1)
+       (arch < 10 && (image->vk.mip_levels != 1 || image->vk.array_layers != 1)))
       return false;
    for (unsigned p = 0; p < image->plane_count; p++) {
       const unsigned min = mali_afbc_min_extent(formats[p]);
@@ -212,7 +239,7 @@ choose_modifier(const struct mali_image *image, const enum pipe_format *formats,
    if (image->wsi_scanout || image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return DRM_FORMAT_MOD_LINEAR;
    if (afbc &&
-       (arch == 7 ? v7_can_use_afbc(image, formats, info) : can_use_afbc(image, formats, arch)))
+       (arch == 7 ? v7_can_use_afbc(image, formats, info) : can_use_afbc(image, formats, arch, info)))
       return mali_afbc_can_ytr(formats[0]) ? MALI_MOD_AFBC_YTR : MALI_MOD_AFBC;
    if (image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
        image->vk.image_type == VK_IMAGE_TYPE_1D ||
@@ -228,18 +255,39 @@ choose_modifier(const struct mali_image *image, const enum pipe_format *formats,
  * Which images get a CRC table for transaction elimination.
  * panvk_should_checksum's rules, plus the ones our CRC handling needs:
  *
- * - optimal tiling (u-interleaved): a linear image can be written through
- *   a host mapping behind the CRC's back;
+ * - optimal tiling (u-interleaved or AFBC): a linear image can be written
+ *   through a host mapping behind the CRC's back;
  * - a single-sampled, single-layer 2D colour attachment of at most 4 bytes
  *   per pixel (panvk's limit); the CRC covers level 0 only;
  * - nothing that writes it outside render passes and copies: no storage
  *   or host-transfer usage, no depth/stencil usage;
- * - no mutable format (views of another format would write the same
- *   memory with other bits), no aliasing flag, no sparse binding;
+ * - mutable format only when VK_KHR_image_format_list lists views with the
+ *   same linear format (the same raw bytes), and no aliasing/sparse flags;
  * - no external or swapchain memory (other processes write it) and no
  *   transient attachment (lazily allocated memory has no CPU mapping to
  *   initialize the CRC state through).
  */
+static bool
+crc_mutable_format_list_ok(const VkImageCreateInfo *info)
+{
+   if (vk_format_get_plane_count(info->format) != 1)
+      return false;
+   const enum pipe_format base = vk_format_to_pipe_format(info->format);
+   if (base == PIPE_FORMAT_NONE)
+      return false;
+   const VkImageFormatListCreateInfo *fmt_list =
+      vk_find_struct_const(info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (!fmt_list || fmt_list->viewFormatCount == 0)
+      return false;
+   const enum pipe_format base_linear = util_format_linear(base);
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      enum pipe_format pf = vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
+      if (pf == PIPE_FORMAT_NONE || util_format_linear(pf) != base_linear)
+         return false;
+   }
+   return true;
+}
+
 bool
 mali_image_wants_crc(const VkImageCreateInfo *info, uint64_t modifier)
 {
@@ -256,8 +304,9 @@ mali_image_wants_crc(const VkImageCreateInfo *info, uint64_t modifier)
                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                        VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)))
       return false;
-   if (info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-                      VK_IMAGE_CREATE_ALIAS_BIT))
+   if (info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_ALIAS_BIT))
+      return false;
+   if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !crc_mutable_format_list_ok(info))
       return false;
    if (external_memory(info))
       return false;
@@ -284,7 +333,9 @@ image_layout(struct mali_device *dev, struct mali_image *image,
    struct mali_physical_device *pdev = mali_device_physical(dev);
 
    /* Swapchain images (VkNativeBufferANDROID) are laid out here and bound
-    * by vkCreateImage; AHB images are not supported. DRM format modifier tiling
+    * by vkCreateImage; AHB images are laid out again from the buffer when
+    * their dedicated memory is imported or exported (mali_device_memory.c).
+    * DRM format modifier tiling
     * takes DRM_FORMAT_MOD_LINEAR from a list, or explicitly with the
     * exporter's row stride and offset for one plane (the WSI layer's
     * imports). */
@@ -366,10 +417,9 @@ image_layout(struct mali_device *dev, struct mali_image *image,
    }
    image->size = offset;
 
-   /* maxResourceSize: an image has to fit one allocation. */
-   if (image->size > pdev->vk.properties.maxMemoryAllocationSize)
+   if (image->size > mali_image_resource_limit(pdev->vk.properties.maxMemoryAllocationSize))
       return layout_error(report, dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                          "image of %llu bytes is above maxMemoryAllocationSize",
+                          "image of %llu bytes is above maxResourceSize",
                           (unsigned long long)image->size);
    return VK_SUCCESS;
 }
@@ -441,10 +491,13 @@ image_requirements(const struct mali_image *image, VkMemoryRequirements2 *pMemor
    vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {
       switch (stype) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
-         /* Only AHB images need a dedicated allocation. */
+         /* Only AHB images need a dedicated allocation: their layout comes
+          * from the buffer (mali_wsi_ahb_image_layout). */
          VkMemoryDedicatedRequirements *d = ext;
-         d->prefersDedicatedAllocation = VK_FALSE;
-         d->requiresDedicatedAllocation = VK_FALSE;
+         const bool ahb = image->vk.external_handle_types &
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+         d->prefersDedicatedAllocation = ahb;
+         d->requiresDedicatedAllocation = ahb;
          break;
       }
       default:
@@ -641,6 +694,11 @@ mali_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
       vk_image_view_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*view));
    if (!view)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const VkImageViewASTCDecodeModeEXT *astc_decode =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_ASTC_DECODE_MODE_EXT);
+   view->astc_narrow = astc_decode &&
+                       astc_decode->decodeMode == VK_FORMAT_R8G8B8A8_UNORM;
 
    VkResult result =
       mali_arch_dispatch(mali_device_physical(dev)->arch, image_view_init_descs, dev, view);

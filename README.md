@@ -1,31 +1,53 @@
 # malisx2
 
 A Vulkan driver for Arm Mali GPUs that talks to Arm's **kbase** kernel
-driver, the one Android phones and handhelds ship. It is written for one
-application, the [ARMSX2](https://github.com/ARMSX2/ARMSX2) PlayStation 2
-emulator, which loads it in place of the system driver. It implements what
-ARMSX2 and the Android Vulkan loader use; every other entry point logs and
+driver, the one Android phones and handhelds ship. Emulators load it in
+place of the system driver. It is written first for the
+[ARMSX2](https://github.com/ARMSX2/ARMSX2) PlayStation 2 emulator, and
+ARMSX2's speed decides its design. It also serves the other Android
+emulators that take a custom GPU driver: ARMSX3 (PlayStation 3), Dolphin,
+Eden, hakuX and Vita3K-Plus. An entry point it does not implement logs and
 fails.
 
-Target: Mali-G615 (Mesa architecture v11, command-stream frontend), on the
-Anbernic RG 477V. The same library serves every GPU of the architectures
-it is built for, picked by the GPU's architecture when the device is
-created: v12 (Mali-G720, G620; command-stream frontend), v11 (Mali-G615,
-G715), v10 (Mali-G310, G510, G610, G710; command-stream frontend), v9
-(Mali-G57, G68, G77, G78, G78AE; job manager) and v7 (Mali-G31, G51, G52,
-G76; job manager). Most of these have not been tried by us; the G720 was
-tried on an OPPO Reno 14 Pro (Android 16). Per-part values (tile buffer
-sizes, anisotropic filtering, the Bifrost compiler's instruction forms)
-come from Mesa's GPU model table. Shaders are compiled with Mesa's kraid
-compiler (Mesa's Bifrost compiler on v7); the driver is built on Mesa's
-shared Vulkan runtime. Midgard, the arch 6 Bifrost parts (G71, G72) and
-arch 13 on are not served.
+Packs for Android and for arm64 Linux are on the
+[releases page](https://github.com/bmdhacks/malisx2/releases). On Android,
+install the zip from the emulator's custom GPU driver setting. A board
+running only the open-source Panthor or Panfrost kernel driver is not
+covered.
+
+## GPUs
+
+One library serves every GPU of the architectures it is built for, picked
+by the GPU's architecture when the device is created:
+
+| Mesa architecture | GPUs | Frontend | Vulkan | Tried on |
+|---|---|---|---|---|
+| v7 | Mali-G31, G51, G52, G76 | job manager | 1.1 | G52 (RK3562 board, ROCKNIX) |
+| v9 | Mali-G57, G68, G77, G78, G78AE | job manager | 1.3 | G57 (Anbernic RG 476H) |
+| v10 | Mali-G310, G510, G610, G710 | command stream | 1.3 | |
+| v11 | Mali-G615, G715 | command stream | 1.3 | G615 (Anbernic RG 477V) |
+| v12 | Mali-G620, G720 | command stream | 1.3 | G720 (OPPO Reno 14 Pro, Android 16) |
+
+Midgard, the arch 6 Bifrost parts (G71, G72) and arch 13 on are not
+served. Per-part values (tile buffer sizes, anisotropic filtering, the
+Bifrost compiler's instruction forms) come from Mesa's GPU model table.
+Shaders are compiled with Mesa's kraid compiler (Mesa's Bifrost compiler on
+v7); the driver is built on Mesa's shared Vulkan runtime.
+
+The aim is that a feature the driver offers is offered on every
+architecture that can run it: 4x MSAA, multiview, 16-bit and 64-bit shader
+types, extended dynamic state and Android hardware buffer import and export
+are the same from v7 to v12.
+Each change is run through the Vulkan conformance suite on the G52, the G57
+and the G615, and through ARMSX2 speed and frame comparisons on the G57 and
+the G615.
 
 On v10, v11 and v12, geometry and tessellation shaders are run through
 Mesa's libpoly: geometry shaders by the vertex shader of the draw,
 tessellation by compute jobs on the vertex/tiler stream
 (`src/vk/cl/mali_tess.cl`). Patches whose tessellation levels are constant
 when the pipeline is created use a pattern tessellated on the CPU instead.
+v7 and v9 have neither stage.
 
 ## Building
 
@@ -95,13 +117,15 @@ is part of this repository or linked into the library.
 
 ## Measurement
 
-`MALISX2_MEASURE=timing` (or `draws`, `csf`, `both`, `shaders`, `cpuprof`;
-on Android the property `debug.malisx2.measure`) makes the driver write GPU
-timestamps per render pass, dispatch and draw, captures of the submitted
-command streams, or the shaders it compiles. `cpuprof` writes no files:
-each application thread logs, about once a second, how much CPU time it
-spent inside the driver and in which entry points. It wraps the device's
-entry points, so it adds a little time of its own to every call. With
+`MALISX2_MEASURE=timing` (or `draws`, `csf`, `both`, `shaders`, `cpuprof`,
+`overlap`; on Android the property `debug.malisx2.measure`) makes the
+driver write GPU timestamps per render pass, dispatch and draw, captures of
+the submitted command streams, or the shaders it compiles. `cpuprof` writes
+no files: each application thread logs, about once a second, how much CPU
+time it spent inside the driver and in which entry points. It wraps the
+device's entry points, so it adds a little time of its own to every call.
+`overlap` (v7 and v9) logs, every 100 ms, what the job manager's draw-job
+overlap controller did. It is the driver's only environment switch. With
 `timing`, the vertex/tiler stream's internal dispatches (the tessellator's
 passes) are timed too.
 

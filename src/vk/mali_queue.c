@@ -1025,9 +1025,14 @@ mali_queue_submit(struct vk_queue *vkq, struct vk_queue_submit *submit)
          q->last_signal[i] = seqno;
    }
 
-   /* What later command buffers order against (see ring_order_waits). */
+   /* What later command buffers order against (see ring_order_waits).
+    * A ONE_TIME_SUBMIT command buffer cannot run again before it is reset:
+    * its TLS buffers are free once this submit's work has finished. */
    for (uint32_t c = 0; c < order.n; c++) {
       struct mali_cmd_buffer *cmd = submit_cmd(submit, c);
+      if ((cmd->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+          !list_is_empty(&cmd->tls_bufs))
+         MALI_PER_ARCH(cmd_tls_retire)(cmd, q->last_signal, MALI_SUBQUEUE_COUNT);
       if (order.intra && c + 1 < order.n) {
          for (unsigned i = 0; i < MALI_SUBQUEUE_COUNT; i++)
             q->handoff[i] += cmd_has_span(cmd, i);

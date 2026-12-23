@@ -133,7 +133,7 @@ pack_tiler_context(struct mali_cmd_buffer *cmd, const struct mali_render_state *
          cfg.geometry_buffer = mali_queue_geom_buf_va(q);
       }
       cfg.hierarchy_mask = MALI_TILER_HIERARCHY_MASK;
-      cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+      cfg.sample_pattern = MALI_SAMPLE_PATTERN(r->samples);
       cfg.first_provoking_vertex = r->first_provoking_vertex;
       cfg.fb_width = r->desc.width;
       cfg.fb_height = r->desc.height;
@@ -157,6 +157,9 @@ MALI_PER_ARCH(cmd_render_tiler)(struct mali_cmd_buffer *cmd)
       return true;
    if (!mali_fb_alloc_tsd(cmd, r))
       return false;
+
+   if (unlikely(r->samples_from_draw))
+      MALI_PER_ARCH(fb_draw_samples)(cmd);
 
    const uint32_t layers = MAX2(r->desc.layer_count, 1);
    const uint32_t td_count = DIV_ROUND_UP(layers, MALI_LAYERS_PER_TILER_CTX);
@@ -452,6 +455,20 @@ flush_tiling(struct mali_cmd_buffer *cmd)
    cmd->cs[MALI_SUBQUEUE_VERTEX_TILER].relative_sync_point++;
 }
 
+/* Multiview: a fragment job for each view's layer only (mali_fb.c); the
+ * FBD register holds layer 0's descriptor on entry. */
+static ATTRIBUTE_NOINLINE void
+fragment_jobs_views(struct cs_builder *b, uint32_t views, struct cs_index fbd, uint32_t fbd_sz)
+{
+   uint32_t at = 0;
+   u_foreach_bit(l, views) {
+      if (l != at)
+         cs_add_imm64(b, fbd, fbd, (uint64_t)(l - at) * fbd_sz);
+      at = l;
+      cs_run_fragment(b, false, MALI_TILE_RENDER_ORDER_Z_ORDER);
+   }
+}
+
 static void
 issue_fragment_jobs(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
                     uint64_t fbd_ptr, uint32_t fbd_sz)
@@ -503,11 +520,15 @@ issue_fragment_jobs(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
 
    struct cs_index fbd = cs_sr_reg64(b, FRAGMENT, FBD_POINTER);
    cs_move64_to(b, fbd, fbd_ptr);
-   const uint32_t layers = MAX2(r->desc.layer_count, 1);
-   for (uint32_t l = 0; l < layers; l++) {
-      if (l)
-         cs_add_imm64(b, fbd, fbd, fbd_sz);
-      cs_run_fragment(b, false, MALI_TILE_RENDER_ORDER_Z_ORDER);
+   if (unlikely(r->desc.view_mask)) {
+      fragment_jobs_views(b, r->desc.view_mask, fbd, fbd_sz);
+   } else {
+      const uint32_t layers = MAX2(r->desc.layer_count, 1);
+      for (uint32_t l = 0; l < layers; l++) {
+         if (l)
+            cs_add_imm64(b, fbd, fbd, fbd_sz);
+         cs_run_fragment(b, false, MALI_TILE_RENDER_ORDER_Z_ORDER);
+      }
    }
    if (unlikely(r->measure_frag))
       mali_measure_end(cmd, r->measure_frag);

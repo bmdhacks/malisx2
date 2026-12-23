@@ -144,17 +144,6 @@ slab_release(struct mali_device *dev, struct mali_cmd_slab *s)
       if (!s)
          return;
    }
-   if (s->tls) {
-      simple_mtx_lock(&dev->slab_lock);
-      if (dev->free_tls_slab_count < MALI_FREE_TLS_SLABS_MAX) {
-         list_add(&s->link, &dev->free_tls_slabs);
-         dev->free_tls_slab_count++;
-         s = NULL;
-      }
-      simple_mtx_unlock(&dev->slab_lock);
-      if (!s)
-         return;
-   }
    if (s->recycle) {
       simple_mtx_lock(&dev->slab_lock);
       if (dev->free_slab_count < MALI_CMD_FREE_SLABS_MAX) {
@@ -217,6 +206,8 @@ cmd_release_memory(struct mali_cmd_buffer *cmd)
    cmd->cur_cpu = NULL;
    cmd->cur_gpu = 0;
    cmd->cur_offset = 0;
+   if (!list_is_empty(&cmd->tls_bufs))
+      MALI_PER_ARCH(cmd_tls_release)(cmd);
    cmd->tls.size = 0;
    cmd->tls.gpu = 0;
    cmd->wls = (struct mali_wls_state){0};
@@ -361,6 +352,7 @@ cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    cmd->vk.dynamic_graphics_state.vi = &cmd->dyn_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->dyn_sl;
    list_inithead(&cmd->slabs);
+   list_inithead(&cmd->tls_bufs);
    util_dynarray_init(&cmd->oq_done, NULL);
    init_streams(cmd);
    cmd_reset_state(cmd);

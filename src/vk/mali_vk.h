@@ -164,6 +164,7 @@ struct mali_jm_queue;
 struct mali_jm_device;
 struct mali_measure;
 struct mali_shader;
+struct mali_v7_null_descs;
 
 /*
  * Measurement (timing.c, shared by both frontends): has submission seq
@@ -210,6 +211,10 @@ enum mali_meta_shader {
    MALI_META_TESS_RECORD_FINISH_QUADS,
    MALI_META_TESS_EMIT_TRIANGLES,
    MALI_META_TESS_EMIT_QUADS,
+   /* CSF indirect draws with a geometry shader or tessellation: the
+    * command read on the GPU (vk/cl/mali_poly_indirect.h). */
+   MALI_META_GS_SETUP_INDIRECT,
+   MALI_META_TESS_SETUP_INDIRECT,
    MALI_META_COUNT,
 };
 
@@ -277,6 +282,7 @@ struct mali_jm_idraw_rec {
    uint32_t indexed;
    uint32_t index_shift;    /* log2 of the index size */
    uint64_t indices;        /* the bound index buffer, its offset applied */
+   uint32_t index_elems;    /* v9: indices in the bound range */
    uint64_t job;            /* v9: the Malloc Vertex job; v7: the Vertex job */
    uint64_t tiler_job;      /* v7: the Tiler job, 0 without one */
    uint64_t first_vertex;   /* FAU words of the vertex shader's system values */
@@ -359,6 +365,29 @@ struct mali_queue {
 
 VK_DEFINE_HANDLE_CASTS(mali_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
 
+/* Per-thread TLS size classes, 16 << k bytes: up to the 32 KiB per thread
+ * a shader may use (mali_shader.c). */
+#define MALI_TLS_CLASSES 12
+
+/* Free shader TLS buffers the device keeps per size class. */
+#define MALI_TLS_FREE_MAX 8
+
+/*
+ * A shader TLS buffer (mali_cmd_state.c cmd_tls_buffer): per-thread stride
+ * 16 << cls, for every thread slot of every core. It belongs to one command
+ * buffer from the pass or dispatch that first needs it until that command
+ * buffer is reset, or, for a ONE_TIME_SUBMIT command buffer, until the
+ * work of the submit that ran it has finished (req, the queue progress
+ * mali_queue_reached waits for). Two jobs that can run at the same time
+ * never share one unless they come from one command buffer.
+ */
+struct mali_tls_buf {
+   struct list_head link;
+   struct mali_kbase_bo bo;
+   uint32_t cls;
+   uint64_t req[3];
+};
+
 struct mali_device {
    struct vk_device vk;
 
@@ -396,9 +425,14 @@ struct mali_device {
    /* Free MALI_WLS_SLAB_SIZE slabs for dispatches' shared memory. */
    struct list_head free_wls_slabs;
    unsigned free_wls_slab_count;
-   /* Free TLS buffers, any size. */
-   struct list_head free_tls_slabs;
-   unsigned free_tls_slab_count;
+   /* Shader TLS buffers no command buffer owns (struct mali_tls_buf),
+    * under slab_lock: free ones per size class, at most MALI_TLS_FREE_MAX
+    * each, and those whose submit may still be running (tls_retired),
+    * which go back to the free lists once the queue has passed their
+    * req. Freed with the device. */
+   struct list_head tls_free[MALI_TLS_CLASSES];
+   unsigned tls_free_count[MALI_TLS_CLASSES];
+   struct list_head tls_retired;
 
    /* Internal shaders, compiled on first use. */
    simple_mtx_t meta_lock;
@@ -445,6 +479,13 @@ struct mali_device {
       uint64_t submits;
    } stats;
 
+   /* Time host threads spent asleep in waits on GPU work (atomic, ns,
+    * mali_sync.c). The job manager's draw-job overlap reads it (mali_jm.h,
+    * struct mali_jm_overlap). Waits on sync files alone do not count, and
+    * neither does the time the window holds the application between a
+    * present and the next acquire: that is mostly the window's own. */
+   uint64_t gpu_wait_ns;
+
    /* How many of each diagnostic the log has been offered
     * (mali_diag_should_log), atomics. */
    struct {
@@ -463,6 +504,9 @@ struct mali_device {
    /* Same object as csf or jm above, untyped: lets frontend-neutral code
     * hold a device pointer without the frontend's type. */
    void *fe;
+   /* v7: what a null descriptor is (mali_descriptor_set.h), made by the
+    * job-manager device init. NULL on other arches. */
+   struct mali_v7_null_descs *v7_null;
 
    /* Timing and command-stream capture (src/measurement/); NULL unless
     * MALISX2_MEASURE or debug.malisx2.measure turns them on. */
@@ -656,6 +700,81 @@ typedef void(VKAPI_PTR *PFN_vkCmdSetDepthCullBelowMALISX2)(VkCommandBuffer comma
                                                           VkBool32 enable, float depth);
 VKAPI_ATTR void VKAPI_CALL mali_v7_CmdSetDepthCullBelowMALISX2(VkCommandBuffer commandBuffer,
                                                               VkBool32 enable, float depth);
+
+/*
+ * vkCmdDrawRunARMSX2, from vkGetDeviceProcAddr on v9 and later (the same
+ * command and structures as ARMSX2's Turnip): a run of indexed draws in
+ * one call. Defined as exactly the effect of these ordinary calls, for
+ * each group g in order (the "expansion"):
+ *
+ *    vkCmdBindPipeline(states[g.state].pipeline)
+ *    vkCmdSetScissor(0, 1, &g.scissor)
+ *    vkCmdSetBlendConstants({g.blend_constant x 4})
+ *    vkCmdBindDescriptorSets(set 0 = run.set0, offsets g.dyn_offset[0..1])
+ *    vkCmdPushDescriptorSet(set 1, the bindings in states[g.state].tex_mask,
+ *                           from textures[g.tex_first...] in binding order)
+ *    vkCmdDrawIndexed(g.index_count, 1, g.first_index, g.vertex_offset, 0)
+ *
+ * with run.layout for every bind and push, line width 1, and the viewport,
+ * vertex buffers and index buffer as last set with the ordinary calls. Set
+ * 0 has at most two dynamic buffers. Set 1 is a push descriptor set; a
+ * texture is written as the set layout's binding type says (a combined
+ * image sampler takes its sampler, an input attachment is in the GENERAL
+ * layout), and a binding outside tex_mask is not written and must not be
+ * read. After the call the ordinary state is the expansion's, except that
+ * set 1 is not known: the application pushes the bindings it needs again
+ * before its next ordinary draw. A run whose size or abi is not this one
+ * records nothing.
+ *
+ * Not on v7: its indexed draws take the index range of
+ * vkCmdSetIndexRangeMALISX2, which a group does not carry.
+ */
+struct mali_draw_run_state {
+   VkPipeline pipeline;
+   uint32_t tex_mask; /* the set-1 bindings the pipeline's shaders read */
+   uint32_t reserved;
+};
+
+struct mali_draw_run_texture {
+   VkImageView view;
+   VkSampler sampler; /* only read for a combined image sampler binding */
+};
+
+struct mali_draw_run_group {
+   uint32_t state;
+   uint32_t tex_first;
+   uint32_t first_index;
+   uint32_t index_count;
+   int32_t vertex_offset;
+   uint32_t dyn_offset[2];
+   float blend_constant;
+   VkRect2D scissor;
+};
+
+#define MALI_DRAW_RUN_ABI 1
+
+struct mali_draw_run {
+   uint32_t size; /* sizeof(struct mali_draw_run) */
+   uint32_t abi;  /* MALI_DRAW_RUN_ABI */
+   uint32_t group_count;
+   uint32_t reserved;
+   VkPipelineLayout layout;
+   VkDescriptorSet set0;
+   const struct mali_draw_run_state *states;
+   const struct mali_draw_run_group *groups;
+   const struct mali_draw_run_texture *textures;
+};
+
+typedef void(VKAPI_PTR *PFN_vkCmdDrawRunARMSX2)(VkCommandBuffer commandBuffer,
+                                               const struct mali_draw_run *run);
+VKAPI_ATTR void VKAPI_CALL mali_v9_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
+                                                    const struct mali_draw_run *run);
+VKAPI_ATTR void VKAPI_CALL mali_v10_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
+                                                     const struct mali_draw_run *run);
+VKAPI_ATTR void VKAPI_CALL mali_v11_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
+                                                     const struct mali_draw_run *run);
+VKAPI_ATTR void VKAPI_CALL mali_v12_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
+                                                     const struct mali_draw_run *run);
 
 /*
  * malisx2's own device extension on v7, in place of

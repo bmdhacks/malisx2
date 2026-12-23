@@ -176,13 +176,22 @@ struct mali_gfx_bind {
    /* Descriptor sets each stage's resource table reads. */
    uint16_t vs_sets, fs_sets;
    /* The vertex shader reads these system values (FAU inputs that change
-    * per draw; draw_id only on v7). */
+    * per draw; draw_id only on v7 and v9). */
    bool vs_first_vertex, vs_base_instance, vs_draw_id;
    bool dynamic;                  /* baked.uses_dynamic_state */
-   bool discard;                  /* static rasterizer discard (v9, v11: such a
-                                   * draw is dropped); false when dynamic */
+   bool discard;                  /* the pipeline draws nothing: static rasterizer
+                                   * discard (false when dynamic), or no position
+                                   * (mali_gfx_discards) */
+   bool robust_indices;           /* robust vertex input: v9 keeps index reads in
+                                   * the bound range */
    bool lines;                    /* PRIMITIVE_SIZE is the line width */
    bool has_fs;
+   /* The provoking-vertex mode of a pipeline whose draws depend on it, on
+    * v9 and later: MALI_PV_FIRST or MALI_PV_LAST when its fragment shader
+    * reads a flat input or its vertex shader writes the layer, else 0
+    * (mali_fb_provoking). Always 0 on v7, where each draw has its own bit. */
+   uint8_t pv_need;
+   uint8_t slow;                  /* MALI_GFX_SLOW_*: dynamic, ANY, the flat mode */
    /* Copies of the static line width and input attachment map, when
     * static_mask has them. */
    float line_width;

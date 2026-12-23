@@ -60,8 +60,18 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
    /* A few queries (ARMSX2 resets two at a time): Write Value jobs, one per
     * counter and one for the availability word. */
    if ((uint64_t)queryCount * (pool->val_count + 1) <= 2 * MALI_QUERY_RESET_JOBS_MAX) {
-      /* Not valid inside a render pass instance (Vulkan). */
-      struct mali_jm_chain *c = mali_jm_cmd_vtc_value(cmd);
+      /* Fragment jobs publish occlusion query availability. Resetting
+       * on the ordinary vtc chain could run ahead of that publication.
+       * Give the small reset the same dependencies as the bulk fill.
+       * Timestamps written by fragment work can be overtaken the same way.
+       * They keep the cheaper order: when ARMSX2 times the GPU it resets two
+       * in each command buffer, and the dependencies would hold up its
+       * vertex work. */
+      const bool occlusion = pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION;
+      if (occlusion)
+         MALI_PER_ARCH(cmd_query_fence)(cmd, true);
+      struct mali_jm_chain *c = occlusion ? mali_jm_cmd_vtc_transfer(cmd) :
+                                            mali_jm_cmd_vtc_value(cmd);
       if (!c)
          return;
       for (uint32_t i = 0; i < queryCount; i++) {
@@ -74,6 +84,8 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
                                       mali_query_avail_va(pool, firstQuery + i), 0, true))
             return;
       }
+      if (occlusion)
+         MALI_PER_ARCH(cmd_query_fence)(cmd, false);
       return;
    }
 
@@ -87,25 +99,78 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
    MALI_PER_ARCH(cmd_query_fence)(cmd, false);
 }
 
-/* Which job chain a timestamp of pipelineStage waits for: the vtc chain
- * only when the stage is exclusively vertex/tiler/compute-side (as
- * mali_jm_queue.c's VTC_ONLY_STAGES classifies a semaphore wait's
- * destination); the fragment chain otherwise, including top/bottom of
- * pipe and "all commands", because a batch's fragment atom already
- * depends on its own vtc atom and the pass/dispatch recorded since asks
- * for the latest point reached so far either way. */
-static bool
-stage_is_vtc_only(VkPipelineStageFlags2 stage)
+/*
+ * Multiview: a query used inside a pass with a view mask takes one query per
+ * view, from `query` on (Vulkan, "Multiview queries"). How the result is
+ * spread over them is up to the implementation as long as they sum to it:
+ * here the first query counts every view and the others read 0, and a
+ * timestamp is written into every one of them.
+ */
+static inline uint32_t
+query_views(const struct mali_cmd_buffer *cmd)
 {
-   const VkPipelineStageFlags2 vtc_only =
-      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+   const struct mali_render_state *r = &cmd->gfx.render;
+   return r->active && r->desc.view_mask ? util_bitcount(r->desc.view_mask) : 1;
+}
+
+/*
+ * Where a timestamp goes (Arm's G57 driver places them the same way):
+ *
+ *  - top of pipe and the vertex, tessellation, geometry and compute
+ *    stages: a job in the vtc chain behind the jobs recorded so far
+ *    (inside a render pass, behind its draws so far). Top of pipe waits
+ *    for nothing else;
+ *  - any stage with fragment work in it (the fragment stages, bottom of
+ *    pipe, all commands, all graphics, transfers, host), outside a render
+ *    pass: a job on the fragment chain, behind the fragment work so far.
+ *    The batch's fragment atom starts after its vtc atom, so the stamp
+ *    waits for every earlier job;
+ *  - the same stages inside a render pass: after the pass's fragment
+ *    jobs, which are written when the pass ends (cmd_oq_pass_end). On the
+ *    fragment chain in the middle of the pass the stamp would land in
+ *    front of them: an application timing its passes would read each
+ *    pass's begin and end as one point.
+ *
+ * A stamp on the fragment chain also waits for vtc work recorded after it
+ * in the same batch. When a pass's Fragment job is ahead of it in its
+ * fragment atom that changes nothing: that job waits for all of the vtc
+ * atom too, and the stamp reads its end. A stamp with no Fragment job
+ * ahead of it (at the start of a command buffer, after compute work) reads
+ * late by that vtc work. Arm's driver gives such a stamp an atom of its
+ * own; ending the batch there would do the same, but ARMSX2's frame starts
+ * with such a stamp, and the extra vtc atom it made for the uploads that
+ * follow cost 0.5 % of frame time on the G57 at 2x. A batch with no vtc
+ * chain of its own waits for the newest vtc atom (frag_after_vtc).
+ */
+static bool
+stage_on_vtc(VkPipelineStageFlags2 stage)
+{
+   const VkPipelineStageFlags2 vtc =
+      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
       VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
       VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
       VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
-   return stage && !(stage & ~vtc_only);
+   return !(stage & ~vtc);
+}
+
+/* The two Write Value jobs of one timestamp: the value, then its
+ * availability word, each behind every earlier job of the chain. */
+static bool
+stamp(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, uint64_t val, uint64_t avail)
+{
+   return mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP, val, 0, true) &&
+          mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64, avail, 1, true);
+}
+
+/* After a stamp on the fragment chain (see above). */
+static void
+stamp_frag_done(struct mali_cmd_buffer *cmd)
+{
+   if (!cmd->jm.cur.vtc.jobs)
+      cmd->jm.cur.frag_after_vtc = true;
 }
 
 /* The stage is a 64-bit mask (VK_KHR_synchronization2): the stages that
@@ -117,16 +182,39 @@ MALI_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStage
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(mali_query_pool, pool, _pool);
+   const struct mali_render_state *r = &cmd->gfx.render;
+   const uint32_t views = query_views(cmd);
 
-   struct mali_jm_chain *c = stage_is_vtc_only(stage) ? mali_jm_cmd_vtc_value(cmd)
-                                                      : mali_jm_cmd_frag(cmd, false);
-   if (!c)
+   if (stage_on_vtc(stage)) {
+      /* Inside a pass that tiles already: its chain (the batch may not
+       * close inside it); else the open batch's. */
+      struct mali_jm_chain *c =
+         r->active && r->tiler ? mali_jm_cmd_pass_vtc(cmd) : mali_jm_cmd_vtc_value(cmd);
+      for (uint32_t v = 0; c && v < views; v++) {
+         if (!stamp(cmd, c, mali_query_val_va(pool, query + v), mali_query_avail_va(pool, query + v)))
+            return;
+      }
       return;
-   if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP,
-                                mali_query_val_va(pool, query), 0, true))
+   }
+
+   if (r->active) {
+      /* Written at the end of the pass (cmd_oq_pass_end); the value word's
+       * address is 8-byte aligned, bit 0 marks it. */
+      uint64_t *slot = util_dynarray_grow(&cmd->jm.oq_done, uint64_t, 2 * views);
+      if (!slot) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      for (uint32_t v = 0; v < views; v++) {
+         slot[2 * v] = mali_query_val_va(pool, query + v) | 1;
+         slot[2 * v + 1] = mali_query_avail_va(pool, query + v);
+      }
       return;
-   mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
-                           mali_query_avail_va(pool, query), 1, true);
+   }
+
+   struct mali_jm_chain *c = mali_jm_cmd_frag(cmd, false);
+   if (c && stamp(cmd, c, mali_query_val_va(pool, query), mali_query_avail_va(pool, query)))
+      stamp_frag_done(cmd);
 }
 
 /* The 1.0 form. A VkPipelineStageFlagBits value is the same bits as the
@@ -177,13 +265,22 @@ MALI_PER_ARCH(cmd_oq_pass_end)(struct mali_cmd_buffer *cmd)
    if (likely(!util_dynarray_num_elements(&cmd->jm.oq_done, uint64_t)))
       return;
    struct mali_jm_chain *c = mali_jm_cmd_frag(cmd, false);
-   if (c) {
-      util_dynarray_foreach(&cmd->jm.oq_done, uint64_t, addr) {
-         if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64, *addr, 1, true))
-            break;
+   const uint64_t *a = util_dynarray_begin(&cmd->jm.oq_done);
+   const unsigned n = util_dynarray_num_elements(&cmd->jm.oq_done, uint64_t);
+   bool ok = c != NULL, ts = false;
+   for (unsigned i = 0; ok && i < n; i++) {
+      if (a[i] & 1) {
+         /* A timestamp written inside the pass (CmdWriteTimestamp2). */
+         ts = true;
+         ok = i + 1 < n && stamp(cmd, c, a[i] & ~1ull, a[i + 1]);
+         i++;
+      } else {
+         ok = mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64, a[i], 1, true);
       }
    }
    util_dynarray_clear(&cmd->jm.oq_done);
+   if (ok && ts)
+      stamp_frag_done(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -214,6 +311,16 @@ MALI_PER_ARCH(CmdBeginQuery)(VkCommandBuffer commandBuffer, VkQueryPool _pool, u
                                    false))
          return;
    }
+   /* Multiview: the other views' queries read 0 (query_views). */
+   const uint32_t views = query_views(cmd);
+   for (uint32_t v = 1; v < views; v++) {
+      for (uint32_t k = 0; k < pool->val_count; k++) {
+         if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_ZERO,
+                                      mali_query_val_va(pool, query + v) + (uint64_t)k * 8, 0,
+                                      false))
+            return;
+      }
+   }
 
    d->oq_addr = counter;
    d->oq_precise = flags & VK_QUERY_CONTROL_PRECISE_BIT;
@@ -235,11 +342,15 @@ MALI_PER_ARCH(CmdEndQuery)(VkCommandBuffer commandBuffer, VkQueryPool _pool, uin
 
    const uint64_t avail = mali_query_avail_va(pool, query);
    if (cmd->gfx.render.active) {
-      uint64_t *slot = util_dynarray_grow(&cmd->jm.oq_done, uint64_t, 1);
-      if (slot)
-         *slot = avail;
-      else
+      /* Multiview: every view's query becomes available (query_views). */
+      const uint32_t views = query_views(cmd);
+      uint64_t *slot = util_dynarray_grow(&cmd->jm.oq_done, uint64_t, views);
+      if (!slot) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      for (uint32_t v = 0; v < views; v++)
+         slot[v] = mali_query_avail_va(pool, query + v);
       return;
    }
    struct mali_jm_chain *c = mali_jm_cmd_frag(cmd, false);

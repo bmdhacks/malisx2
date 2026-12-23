@@ -254,6 +254,10 @@ static void
 draw_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 {
    struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   if (d->pipeline->tess) {
+      MALI_PER_ARCH(cmd_draw_tess_gs)(cmd, di);
+      return;
+   }
    const struct mali_gs_shaders *g = d->pipeline->gs;
    const struct poly_gs_info *info = &g->info;
    const enum mesa_prim prim = draw_topology(cmd);
@@ -275,8 +279,12 @@ draw_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    poly_vertex_params_set_draw(&vp, verts, inst);
    vp.output_buffer = vout.gpu;
    if (di->indexed) {
+      /* An index buffer that ends before the first index: the out-of-range
+       * loads read the first element (poly_load_index), so point it at the
+       * sink, which reads zero (libpoly's poly_index_buffer). */
       const uint32_t isz = d->ib.index_size;
-      vp.index_buffer = d->ib.addr + (uint64_t)di->first_index * isz;
+      vp.index_buffer = poly_index_buffer(d->ib.addr, d->ib.size / isz, di->first_index, isz,
+                                          PAN_SHADER_OOB_ADDRESS);
       vp.index_size_B = isz;
       vp.index_buffer_range_el = poly_index_buffer_range_el(d->ib.size / isz, di->first_index);
    }
@@ -301,17 +309,19 @@ draw_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 
    if (g->fused_slots) {
       /* One draw (mali_shader.c fused_gs_rast): a list of fused_slots
-       * vertices per input primitive, for each instance. */
-      d->poly_vertex_params = upload(cmd, &vp, sizeof(vp));
-      d->poly_geometry_params = upload(cmd, &gp, sizeof(gp));
-      if (!d->poly_vertex_params || !d->poly_geometry_params)
+       * vertices per input primitive, for each instance, with the
+       * application's first vertex and first instance, which the vertex
+       * shader it runs reads. */
+      d->sysvals.poly.vertex_params = upload(cmd, &vp, sizeof(vp));
+      d->sysvals.poly.geometry_params = upload(cmd, &gp, sizeof(gp));
+      if (!d->sysvals.poly.vertex_params || !d->sysvals.poly.geometry_params)
          return;
-      d->first_vertex = di->vertex_offset;
-      d->base_instance = di->first_instance;
       d->dirty |= MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_VS_SRT;
       const struct mali_draw_info ld = {
          .count = prims * g->fused_slots,
          .instance_count = inst,
+         .vertex_offset = di->vertex_offset,
+         .first_instance = di->first_instance,
       };
       draw_viewports(cmd, &ld);
       return;
@@ -333,9 +343,9 @@ draw_gs(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       isz = 1;
    }
 
-   d->poly_vertex_params = upload(cmd, &vp, sizeof(vp));
-   d->poly_geometry_params = upload(cmd, &gp, sizeof(gp));
-   if (!d->poly_vertex_params || !d->poly_geometry_params || (isz && !ib))
+   d->sysvals.poly.vertex_params = upload(cmd, &vp, sizeof(vp));
+   d->sysvals.poly.geometry_params = upload(cmd, &gp, sizeof(gp));
+   if (!d->sysvals.poly.vertex_params || !d->sysvals.poly.geometry_params || (isz && !ib))
       return;
 
    /* The vertex shader over (vertices, instances), then the geometry
@@ -565,14 +575,18 @@ draw_tess(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    poly_vertex_params_set_draw(&vp, verts, inst);
    vp.output_buffer = vout.gpu;
    if (di->indexed) {
+      /* An index buffer that ends before the first index: the out-of-range
+       * loads read the first element (poly_load_index), so point it at the
+       * sink, which reads zero (libpoly's poly_index_buffer). */
       const uint32_t isz = d->ib.index_size;
-      vp.index_buffer = d->ib.addr + (uint64_t)di->first_index * isz;
+      vp.index_buffer = poly_index_buffer(d->ib.addr, d->ib.size / isz, di->first_index, isz,
+                                          PAN_SHADER_OOB_ADDRESS);
       vp.index_size_B = isz;
       vp.index_buffer_range_el = poly_index_buffer_range_el(d->ib.size / isz, di->first_index);
    }
-   d->poly_vertex_params = upload(cmd, &vp, sizeof(vp));
-   d->poly_tess_params = upload(cmd, &tp, sizeof(tp));
-   if (!d->poly_vertex_params || !d->poly_tess_params)
+   d->sysvals.poly.vertex_params = upload(cmd, &vp, sizeof(vp));
+   d->sysvals.poly.tess_params = upload(cmd, &tp, sizeof(tp));
+   if (!d->sysvals.poly.vertex_params || !d->sysvals.poly.tess_params)
       return;
 
    d->first_vertex = di->vertex_offset;
@@ -622,7 +636,7 @@ draw_tess(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    const unsigned domain = t->mode == TESS_PRIMITIVE_ISOLINES ? 0
                            : t->mode == TESS_PRIMITIVE_QUADS  ? 2
                                                               : 1;
-   const struct mali_meta_tess_push push = {.params = d->poly_tess_params};
+   const struct mali_meta_tess_push push = {.params = d->sysvals.poly.tess_params};
    const uint32_t groups[3] = {DIV_ROUND_UP(patches, 64), 1, 1};
    const uint32_t one[3] = {1, 1, 1};
    const struct mali_shader *count =
@@ -675,9 +689,16 @@ draw_tess(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    d->ib.size = POLY_HEAP_SIZE;
    d->ib.index_size = 4;
    d->dirty |= MALI_GFX_DIRTY_INDEX | MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_VS_SRT;
-   MALI_PER_ARCH(cmd_draw_indexed_indirect_one)(cmd, tp.out_draws);
+   MALI_PER_ARCH(cmd_draw_indirect_one)(cmd, true, tp.out_draws);
    d->ib = saved_ib;
    d->dirty |= MALI_GFX_DIRTY_INDEX;
+}
+
+/* The tessellator's heap, for the indirect forms (mali_cmd_draw_poly.c). */
+uint64_t
+MALI_PER_ARCH(cmd_poly_heap)(struct mali_cmd_buffer *cmd)
+{
+   return poly_heap(cmd);
 }
 #endif /* MALI_WITH_POLY */
 

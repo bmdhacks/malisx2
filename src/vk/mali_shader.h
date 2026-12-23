@@ -84,6 +84,24 @@ struct mali_input_attachment_info {
    uint32_t conversion;
 };
 
+/*
+ * The system values the command buffer's draw state holds as they are
+ * (mali_gfx_draw_state::sysvals); the draw copies them in one piece
+ * (mali_cmd_state.h mali_gfx_fill_sysvals).
+ */
+struct mali_gfx_draw_sysvals {
+   /* Geometry shaders (mali_gs.c): the draw's libpoly parameter blocks
+    * (struct poly_vertex_params, poly_geometry_params, poly_tess_params). */
+   struct {
+      mali_aligned_u64 vertex_params;
+      mali_aligned_u64 geometry_params;
+      mali_aligned_u64 tess_params;
+   } poly;
+   /* Unused. Without it the struct is 24 bytes and the draw takes more
+    * host instructions: 5 a draw on v7, 1 on v10 and v11. */
+   uint32_t spare[2];
+} __attribute__((aligned(8)));
+
 struct mali_graphics_sysvals {
    /* Blend constants first: blend shaders read them from FAU 0-1 whatever
     * the fragment shader's packing. */
@@ -132,17 +150,14 @@ struct mali_graphics_sysvals {
     * bitmask (bit = raw vertex id), 0 when every vertex in the range is
     * referenced (mali_shader.c v7_guard_vs_stores). */
    mali_aligned_u64 vs_ref_mask;
-   /* v7: DrawIndex, the draw's index in a multi-draw indirect (0 for a
-    * direct draw). */
+   /* v7, v9: DrawIndex, the draw's index in a multi-draw indirect (0 for
+    * a direct draw). */
    uint32_t draw_id;
-   uint32_t _pad_draw_id;
-   /* Geometry shaders (mali_gs.c): the draw's libpoly parameter blocks
-    * (struct poly_vertex_params, poly_geometry_params, poly_tess_params). */
-   struct {
-      mali_aligned_u64 vertex_params;
-      mali_aligned_u64 geometry_params;
-      mali_aligned_u64 tess_params;
-   } poly;
+   /* v7, v9: gl_ViewIndex in every stage of a multiview pipeline. The
+    * job manager draws once per view and sets it (mali_jm_cmd_draw.c,
+    * mali_jm_cmd_draw_v7.c); 0 outside multiview. */
+   uint32_t view_index;
+   struct mali_gfx_draw_sysvals draw;
 } __attribute__((aligned(8)));
 
 static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==
@@ -188,7 +203,12 @@ struct mali_compute_sysvals {
     * dispatch's dynamic storage buffer table (mali_jm_desc_v7.c). */
    struct {
       mali_aligned_u64 sets[MALI_MAX_SETS + 1];
+      uint32_t static_ssbos[MALI_STATIC_SSBO_COUNT][4];
    } v7_desc;
+#else
+   /* Resource handles supply addresses. Only explicit size queries need
+    * a descriptor word in the dispatch's uniforms. */
+   uint32_t static_ssbo_sizes[MALI_STATIC_SSBO_COUNT];
 #endif
 } __attribute__((aligned(8)));
 
@@ -238,6 +258,10 @@ struct mali_ubo_push_word {
 /* Constant 64-bit words the driver puts in a shader's FAU block (texture
  * handles, mali_shader.c "Constant texture handles"). */
 #define MALI_MAX_SHADER_FAU_CONSTS 8
+
+static_assert(sizeof(struct mali_compute_sysvals) + MALI_MAX_PUSH_CONSTANTS_SIZE <=
+                 (MALI_FAU_WORD_COUNT - MALI_MAX_SHADER_FAU_CONSTS) * MALI_FAU_WORD_SIZE,
+              "compute system values, push constants and texture handles fit in FAU");
 
 /*
  * Which FAU words the shader reads. The command buffer builds the
@@ -312,6 +336,9 @@ mali_shader_fau_consts(const struct mali_shader_fau *fau, uint64_t *out)
 struct mali_shader_desc_info {
    uint32_t used_set_mask;
    uint32_t driver_table_prefix;
+   /* Fixed storage buffers read through compute system values. */
+   uint32_t static_ssbo_count;
+   uint32_t static_ssbo_map[MALI_STATIC_SSBO_COUNT];
    /* v7: the dynamic uniform buffers first (v7.dyn_ubo_count of them),
     * then the dynamic storage buffers. */
    struct {
@@ -338,6 +365,41 @@ struct mali_shader_desc_info {
     * reads the attribute descriptors at the start of table 0. */
    bool needs_varying_descs;
 };
+
+/* A fixed, ordinary binding stays unchanged from recording to dispatch.
+ * Leave mutable sets, partially bound arrays and dynamic offsets live. */
+static inline int
+mali_static_ssbo_index(struct mali_shader_desc_info *desc,
+                       const struct mali_descriptor_set_layout *layout, unsigned set,
+                       unsigned slot)
+{
+   if (!layout || layout->flags || layout->has_variable_count)
+      return -1;
+
+#if !MALI_SHADER_V7
+   if (mali_ssbo_size_index(layout, slot) < 0)
+      return -1;
+#endif
+
+   const uint32_t handle = MALI_COPY_DESC_HANDLE(set, slot);
+   for (unsigned i = 0; i < desc->static_ssbo_count; ++i) {
+      if (desc->static_ssbo_map[i] == handle)
+         return i;
+   }
+   if (desc->static_ssbo_count == MALI_STATIC_SSBO_COUNT)
+      return -1;
+
+   for (unsigned i = 0; i < layout->binding_count; ++i) {
+      const struct mali_descriptor_set_binding_layout *bl = &layout->bindings[i];
+      if (bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && bl->desc_idx == slot &&
+          bl->desc_count == 1 && !bl->flags) {
+         unsigned idx = desc->static_ssbo_count++;
+         desc->static_ssbo_map[idx] = handle;
+         return idx;
+      }
+   }
+   return -1;
+}
 
 /*
  * The Bifrost (v7) descriptor model, panvk_v7's
@@ -621,7 +683,8 @@ MALI_PER_ARCH_DECL(bool, shader_fs_keeps_dual_source,
 /* The generic lowering that depends only on the shader and the GPU
  * (panvk_preprocess_nir); run on the NIR from vtn before
  * mali_shader_compile. */
-MALI_PER_ARCH_DECL(void, shader_preprocess, (struct mali_device *dev, nir_shader *nir));
+MALI_PER_ARCH_DECL(void, shader_preprocess,
+                   (struct mali_device *dev, nir_shader *nir, bool has_base_workgroup_id));
 
 /*
  * Lower, compile (kraid on v9 and v11, Mesa's Bifrost backend on v7),
@@ -649,6 +712,15 @@ MALI_PER_CSF_ARCH_DECL(VkResult, shader_compile_tess,
                         struct mali_tess_shaders *out));
 MALI_PER_CSF_ARCH_DECL(void, tess_shaders_unref,
                        (struct mali_device *dev, struct mali_tess_shaders *t));
+/* Tessellation with a geometry shader: the evaluation shader feeds the
+ * geometry shader as its vertex shader would (gs->sw_vs; t->tes NULL).
+ * Consumes the four NIRs. */
+MALI_PER_CSF_ARCH_DECL(VkResult, shader_compile_tess_gs,
+                       (struct mali_device *dev, const struct mali_shader_compile_info *vs,
+                        const struct mali_shader_compile_info *tcs,
+                        const struct mali_shader_compile_info *tes,
+                        const struct mali_shader_compile_info *gs, const blake3_hash key,
+                        struct mali_tess_shaders *out, struct mali_gs_shaders *gs_out));
 #endif
 
 /* Driver-side NIR lowering entry points (mali_nir_*.c). */

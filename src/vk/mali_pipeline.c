@@ -11,9 +11,8 @@
  * which panvk uses) built on per-shader objects; we use its pieces
  * (SPIR-V to NIR for a stage, stage hashing, robustness, the pipeline
  * cache, graphics state parsing) but create the pipeline objects ourselves,
- * because a pipeline here bakes hardware words at creation, as the blob
- * does, and ARMSX2 needs only vertex + fragment and compute pipelines
- * without libraries.
+ * because a pipeline here bakes hardware words at creation, including
+ * when linking graphics pipeline libraries.
  *
  * Shaders are cached per stage. Keys:
  *   vertex   = BLAKE3("vs", stage, layout, view mask, the generic varyings
@@ -80,6 +79,8 @@
 /* ---------------------------------------------------------------------- */
 /* Destruction and bind                                                    */
 
+struct mali_graphics_pipeline_library;
+
 static void
 graphics_pipeline_destroy(struct vk_device *vk_dev, struct vk_pipeline *vk_pipeline,
                           const VkAllocationCallbacks *alloc)
@@ -141,7 +142,7 @@ pipeline_cmd_bind(struct vk_command_buffer *cmd, struct vk_pipeline *pipeline)
  * programs (struct mali_gs_shaders, struct mali_tess_shaders): each is an
  * executable of the stage it carries out, and the program that runs two
  * stages at once (the vertex shader fused into the next one) lists both. */
-#define MALI_MAX_EXECUTABLES 6
+#define MALI_MAX_EXECUTABLES 7
 
 struct mali_executable {
    const struct mali_shader *s;
@@ -174,7 +175,18 @@ pipeline_executables(struct vk_pipeline *vp, struct mali_executable out[MALI_MAX
 #if MALI_WITH_POLY && PAN_ARCH >= 10
    if (p->gs) {
       const VkShaderStageFlags fused = p->gs->sw_vs ? 0 : VK_SHADER_STAGE_VERTEX_BIT;
-      add_executable(out, &n, p->gs->sw_vs, VK_SHADER_STAGE_VERTEX_BIT, "Vertex shader");
+      if (p->tess) {
+         /* Tessellation with a geometry shader: the evaluation shader is
+          * the geometry shader's input stage. */
+         const VkShaderStageFlags tfused = p->tess->sw_vs ? 0 : VK_SHADER_STAGE_VERTEX_BIT;
+         add_executable(out, &n, p->tess->sw_vs, VK_SHADER_STAGE_VERTEX_BIT, "Vertex shader");
+         add_executable(out, &n, p->tess->tcs, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | tfused,
+                        "Tessellation control shader");
+         add_executable(out, &n, p->gs->sw_vs, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                        "Tessellation evaluation shader");
+      } else {
+         add_executable(out, &n, p->gs->sw_vs, VK_SHADER_STAGE_VERTEX_BIT, "Vertex shader");
+      }
       add_executable(out, &n, p->gs->main, VK_SHADER_STAGE_GEOMETRY_BIT | fused,
                      "Geometry shader");
       add_executable(out, &n, p->gs->count, VK_SHADER_STAGE_GEOMETRY_BIT | fused,
@@ -265,6 +277,51 @@ static const struct vk_pipeline_ops graphics_pipeline_ops = {
    .cmd_bind = pipeline_cmd_bind,
 };
 
+struct mali_lib_stage {
+   VkShaderStageFlagBits stage;
+   struct vk_pipeline_robustness_state rs;
+   blake3_hash stage_hash;
+   nir_shader *nir;
+   struct mali_shader *shader;
+   bool has_fs_link;
+   uint64_t fs_reads;
+   uint64_t fs_noperspective;
+};
+
+struct mali_graphics_pipeline_library {
+   struct mali_pipeline base;
+   struct vk_graphics_pipeline_state state;
+   void *state_mem;
+   uint32_t stage_count;
+   struct mali_lib_stage stages[5];
+};
+
+static inline struct mali_graphics_pipeline_library *
+mali_graphics_pipeline_library(struct vk_pipeline *p)
+{
+   assert(p->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS);
+   return container_of(p, struct mali_graphics_pipeline_library, base.vk);
+}
+
+static void
+graphics_pipeline_library_destroy(struct vk_device *vk_dev, struct vk_pipeline *vk_pipeline,
+                                  const VkAllocationCallbacks *alloc)
+{
+   struct mali_device *dev = container_of(vk_dev, struct mali_device, vk);
+   struct mali_graphics_pipeline_library *lib = mali_graphics_pipeline_library(vk_pipeline);
+
+   for (uint32_t i = 0; i < lib->stage_count; i++) {
+      ralloc_free(lib->stages[i].nir);
+      MALI_PER_ARCH(shader_unref)(dev, lib->stages[i].shader);
+   }
+   vk_free2(&dev->vk.alloc, alloc, lib->state_mem);
+   vk_pipeline_free(vk_dev, alloc, vk_pipeline);
+}
+
+static const struct vk_pipeline_ops graphics_pipeline_library_ops = {
+   .destroy = graphics_pipeline_library_destroy,
+};
+
 static const struct vk_pipeline_ops compute_pipeline_ops = {
    .destroy = compute_pipeline_destroy,
    .get_executable_properties = pipeline_get_executable_properties,
@@ -298,9 +355,14 @@ struct stage {
    blake3_hash stage_hash;
    blake3_hash key;
    nir_shader *nir;
+   const nir_shader *lib_nir;
+   struct mali_shader *lib_shader;
    struct mali_shader *shader;
    bool cache_hit;
    int64_t duration_ns;
+   bool has_fs_link;
+   uint64_t fs_reads;
+   uint64_t fs_noperspective;
    /* Vertex stage: the generic varying slots the fragment stage reads (~0: all, for a
     * pipeline whose fragment stage is unknown). */
    uint64_t keep_outputs;
@@ -359,7 +421,6 @@ stage_lookup(struct mali_device *dev, struct vk_pipeline_cache *cache, struct st
       return false;
    }
    st->shader = container_of(obj, struct mali_shader, base);
-   st->cache_hit = true;
    p_atomic_inc(&dev->pipeline_stats.shader_cache_hits);
    return true;
 }
@@ -390,6 +451,10 @@ stage_to_nir(struct mali_device *dev, VkPipelineCreateFlags2KHR flags, struct st
 {
    if (st->nir)
       return VK_SUCCESS;
+   if (st->lib_nir) {
+      st->nir = nir_shader_clone(NULL, st->lib_nir);
+      return st->nir ? VK_SUCCESS : vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    const uint32_t *words;
    size_t size;
@@ -410,7 +475,11 @@ stage_to_nir(struct mali_device *dev, VkPipelineCreateFlags2KHR flags, struct st
                        "the %s stage's SPIR-V was rejected by the SPIR-V front end",
                        mesa_shader_stage_name(stage));
 
-   MALI_PER_ARCH(shader_preprocess)(dev, st->nir);
+   /* Nonzero bases require VK_PIPELINE_CREATE_DISPATCH_BASE_BIT. Folding
+    * the base to zero lets ordinary pipelines use the hardware IDs directly. */
+   const bool has_base_workgroup_id = stage != MESA_SHADER_COMPUTE ||
+                                     (flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR);
+   MALI_PER_ARCH(shader_preprocess)(dev, st->nir, has_base_workgroup_id);
    return VK_SUCCESS;
 }
 
@@ -425,7 +494,7 @@ stage_dump(const struct stage *st, const struct mali_shader *s)
 {
    static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
    const char *dir = mali_measure_shader_dir();
-   if (!dir)
+   if (!dir || !st->info)
       return;
    simple_mtx_lock(&lock);
 
@@ -515,6 +584,12 @@ static VkResult
 fs_link_info(struct mali_device *dev, struct vk_pipeline_cache *cache,
              VkPipelineCreateFlags2KHR flags, struct stage *fs, struct fs_link *link)
 {
+   if (fs->has_fs_link) {
+      link->reads = fs->fs_reads;
+      link->noperspective = fs->fs_noperspective;
+      return VK_SUCCESS;
+   }
+
    uint8_t key[2 + sizeof(fs->stage_hash)];
    memcpy(key, "fl", 2);
    memcpy(key + 2, fs->stage_hash, sizeof(fs->stage_hash));
@@ -630,6 +705,8 @@ stage_finish(struct mali_device *dev, struct stage *st)
 {
    ralloc_free(st->nir);
    st->nir = NULL;
+   MALI_PER_ARCH(shader_unref)(dev, st->lib_shader);
+   st->lib_shader = NULL;
    MALI_PER_ARCH(shader_unref)(dev, st->shader);
    st->shader = NULL;
 }
@@ -760,12 +837,16 @@ write_feedback(const void *pNext, const struct stage *stages, uint32_t stage_cou
       fb->pPipelineCreationFeedback->duration = duration_ns;
    }
 
-   for (uint32_t i = 0; i < fb->pipelineStageCreationFeedbackCount && i < stage_count; i++) {
-      fb->pPipelineStageCreationFeedbacks[i].flags =
-         VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
+   uint32_t j = 0;
+   for (uint32_t i = 0; i < stage_count && j < fb->pipelineStageCreationFeedbackCount; i++) {
+      /* Imported stages have no corresponding entry in pStages. */
+      if (!stages[i].info)
+         continue;
+      VkPipelineCreationFeedback *stage = &fb->pPipelineStageCreationFeedbacks[j++];
+      stage->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
          (stages[i].cache_hit && app_cache ?
              VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT : 0);
-      fb->pPipelineStageCreationFeedbacks[i].duration = stages[i].duration_ns;
+      stage->duration = stages[i].duration_ns;
    }
 }
 
@@ -897,11 +978,38 @@ fill_bind(struct mali_device *dev, struct mali_graphics_pipeline *p)
    bd->vary_size = p->fs ? p->vs->info.varyings.formats.generic_size_B : 0;
    bd->tls_size = bk->tls_size;
    bd->dynamic = bk->uses_dynamic_state;
-   bd->discard = !bk->uses_dynamic_state && p->state.rs.rasterizer_discard_enable;
+   /* The last pre-rasterization stage may write no gl_Position: the
+    * position is then undefined, and there is no position for the tiler
+    * to read (v7 reads address 0, v9 ends the job with a data fault, v11
+    * with a stream error). The pipeline draws nothing, whatever its
+    * rasterizer discard state. */
+   bd->discard = !(p->vs->info.outputs_written & VARYING_BIT_POS) ||
+                 (!bk->uses_dynamic_state && p->state.rs.rasterizer_discard_enable);
    /* A dynamic topology keeps the point size (mali_cmd_draw.c reads
     * baked.prim only when it is static). */
    bd->lines = bk->prim != MESA_PRIM_COUNT && u_reduced_prim(bk->prim) == MESA_PRIM_LINES;
    bd->has_fs = p->fs != NULL;
+#if PAN_ARCH >= 9
+   /* What the pass's provoking-vertex bit changes: which vertex a flat
+    * input comes from (the compiler notes any flat varying load), and
+    * which vertex's layer the tiler takes. The rasterization of the other
+    * draws is the same in either mode. */
+   if ((p->fs && p->fs->info.bifrost.uses_flat_shading) ||
+       (p->vs->info.outputs_written & VARYING_BIT_LAYER))
+      bd->pv_need = p->state.rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                       ? MALI_PV_LAST
+                       : MALI_PV_FIRST;
+#endif
+   /* The geometry and tessellation lowerings order their primitives'
+    * vertices by the provoking-vertex mode, a system value taken from the
+    * command buffer's state (mali_gfx_fill_sysvals), which a pipeline
+    * without dynamic state does not copy at bind: MALI_GFX_SLOW_POLY has
+    * the draw copy it. */
+   bd->slow = MALI_GFX_SLOW_ANY | (bd->dynamic ? MALI_GFX_SLOW_DYNAMIC : 0) |
+              (p->gs || p->tess ? MALI_GFX_SLOW_POLY : 0) |
+              (bd->pv_need == MALI_PV_FIRST  ? MALI_GFX_SLOW_FLAT_FIRST
+               : bd->pv_need == MALI_PV_LAST ? MALI_GFX_SLOW_FLAT_LAST
+                                             : 0);
    bd->vs_sets = stage_sets(p->vs);
    bd->vs_first_vertex =
       BITSET_TEST(p->vs->fau.used_sysvals,
@@ -1045,7 +1153,7 @@ clip_fs_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_FRAGMENT),
       CLIP_FS_NAME);
-   MALI_PER_ARCH(shader_preprocess)(dev, b.shader);
+   MALI_PER_ARCH(shader_preprocess)(dev, b.shader, true);
 
    /* The shader reads no buffer or image. */
    const struct vk_pipeline_robustness_state rs = {
@@ -1091,14 +1199,230 @@ tess_prim(const struct mali_tess_shaders *t)
 #endif
 
 static VkResult
-create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
-                         const VkGraphicsPipelineCreateInfo *ci,
-                         const VkAllocationCallbacks *alloc, VkPipeline *out)
+lib_add_stage(struct mali_device *dev, struct mali_graphics_pipeline_library *lib,
+              const struct mali_lib_stage *src)
+{
+   for (uint32_t i = 0; i < lib->stage_count; i++) {
+      if (lib->stages[i].stage == src->stage)
+         return VK_SUCCESS;
+   }
+   assert(lib->stage_count < ARRAY_SIZE(lib->stages));
+   struct mali_lib_stage *dst = &lib->stages[lib->stage_count++];
+   memset(dst, 0, sizeof(*dst));
+   dst->stage = src->stage;
+   dst->rs = src->rs;
+   memcpy(dst->stage_hash, src->stage_hash, sizeof(dst->stage_hash));
+   if (src->nir) {
+      dst->nir = nir_shader_clone(NULL, src->nir);
+      if (!dst->nir)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   if (src->shader)
+      dst->shader = mali_shader_ref(src->shader);
+   dst->has_fs_link = src->has_fs_link;
+   dst->fs_reads = src->fs_reads;
+   dst->fs_noperspective = src->fs_noperspective;
+   return VK_SUCCESS;
+}
+
+static void
+vs_compute_key(const struct stage *vs, const struct vk_pipeline_layout *layout,
+               uint32_t view_mask, uint64_t keep_outputs, uint32_t noperspective,
+               blake3_hash out_key)
+{
+   struct mesa_blake3 h;
+   _mesa_blake3_init(&h);
+   _mesa_blake3_update(&h, "vs", 2);
+   _mesa_blake3_update(&h, vs->stage_hash, sizeof(vs->stage_hash));
+   hash_layout(&h, layout);
+   _mesa_blake3_update(&h, &view_mask, sizeof(view_mask));
+   _mesa_blake3_update(&h, &keep_outputs, sizeof(keep_outputs));
+   _mesa_blake3_update(&h, &noperspective, sizeof(noperspective));
+   _mesa_blake3_final(&h, out_key);
+}
+
+static VkResult
+create_graphics_pipeline_library(struct mali_device *dev, VkPipelineCache cache_handle,
+                                 const VkGraphicsPipelineCreateInfo *ci,
+                                 const VkAllocationCallbacks *alloc, VkPipeline *out)
 {
    const int64_t start = os_time_get_nano();
    const VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(ci);
    VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
    struct vk_pipeline_cache *cache = pick_cache(dev, cache_handle);
+   const VkPipelineLibraryCreateInfoKHR *sub_libs =
+      vk_find_struct_const(ci->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
+   struct stage stages[5];
+   uint32_t stage_count = 0;
+   VkResult result = VK_SUCCESS;
+
+   *out = VK_NULL_HANDLE;
+
+   struct mali_graphics_pipeline_library *lib =
+      vk_pipeline_zalloc(&dev->vk, &graphics_pipeline_library_ops,
+                         VK_PIPELINE_BIND_POINT_GRAPHICS, flags, alloc, sizeof(*lib));
+   if (!lib)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct vk_graphics_pipeline_all_state all;
+   struct vk_graphics_pipeline_state state = {0};
+   if (sub_libs) {
+      for (uint32_t i = 0; i < sub_libs->libraryCount; i++) {
+         VK_FROM_HANDLE(vk_pipeline, vp, sub_libs->pLibraries[i]);
+         struct mali_graphics_pipeline_library *sub = mali_graphics_pipeline_library(vp);
+         vk_graphics_pipeline_state_merge(&state, &sub->state);
+         for (uint32_t j = 0; j < sub->stage_count; j++) {
+            result = lib_add_stage(dev, lib, &sub->stages[j]);
+            if (result != VK_SUCCESS)
+               goto fail;
+         }
+      }
+   }
+
+   /* Merging borrows state from the inputs, which can be destroyed as
+    * soon as this call returns. Keep an owned copy of the combined state. */
+   result = vk_graphics_pipeline_state_fill(&dev->vk, &state, ci, NULL, NULL, 0, &all,
+                                            NULL, 0, NULL);
+   if (result != VK_SUCCESS)
+      goto fail;
+   result = vk_graphics_pipeline_state_copy(&dev->vk, &lib->state, &state, alloc,
+                                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
+                                            &lib->state_mem);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   bool has_poly_pre = false;
+   for (uint32_t i = 0; i < ci->stageCount; i++) {
+      const VkPipelineShaderStageCreateInfo *si = &ci->pStages[i];
+      if (vk_pipeline_shader_stage_is_null(si))
+         continue;
+      if (si->stage == VK_SHADER_STAGE_GEOMETRY_BIT ||
+          si->stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT ||
+          si->stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+         has_poly_pre = true;
+   }
+   for (uint32_t i = 0; i < lib->stage_count; i++) {
+      if (lib->stages[i].stage == VK_SHADER_STAGE_GEOMETRY_BIT ||
+          lib->stages[i].stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT ||
+          lib->stages[i].stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+         has_poly_pre = true;
+   }
+
+   uint32_t seen_stages = 0;
+   for (uint32_t i = 0; i < lib->stage_count; i++)
+      seen_stages |= lib->stages[i].stage;
+
+   for (uint32_t i = 0; i < ci->stageCount; i++) {
+      const VkPipelineShaderStageCreateInfo *si = &ci->pStages[i];
+      if (vk_pipeline_shader_stage_is_null(si))
+         continue;
+      switch (si->stage) {
+      case VK_SHADER_STAGE_VERTEX_BIT:
+      case VK_SHADER_STAGE_FRAGMENT_BIT:
+#if MALI_WITH_POLY && PAN_ARCH >= 10
+      case VK_SHADER_STAGE_GEOMETRY_BIT:
+      case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
+      case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
+#endif
+         break;
+      default:
+         result = vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                            "shader stage 0x%x is not supported", si->stage);
+         goto fail;
+      }
+
+      if (seen_stages & si->stage)
+         continue;
+      seen_stages |= si->stage;
+
+      struct stage *st = &stages[stage_count++];
+      stage_init(dev, flags, ci->pNext, si, st);
+
+      /* A fragment input mask alone cannot reconstruct a library. Cache
+       * the preprocessed shader before any link-dependent lowering. */
+      const int64_t stage_start = os_time_get_nano();
+      uint8_t key[2 + sizeof(st->stage_hash)] = {'g', 'l'};
+      memcpy(key + 2, st->stage_hash, sizeof(st->stage_hash));
+      if (cache) {
+         const mesa_shader_stage stage = vk_to_mesa_shader_stage(si->stage);
+         st->nir = vk_pipeline_cache_lookup_nir(
+            cache, key, sizeof(key), MALI_PER_ARCH(shader_nir_options)(dev, stage),
+            &st->cache_hit, NULL);
+      }
+      if (!st->nir) {
+         if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+            result = VK_PIPELINE_COMPILE_REQUIRED;
+            goto fail;
+         }
+         st->cache_hit = false;
+         result = stage_to_nir(dev, flags, st);
+         if (result != VK_SUCCESS)
+            goto fail;
+         if (cache)
+            vk_pipeline_cache_add_nir(cache, key, sizeof(key), st->nir);
+      }
+
+      struct mali_lib_stage *lst = &lib->stages[lib->stage_count++];
+      lst->stage = si->stage;
+      lst->rs = st->rs;
+      memcpy(lst->stage_hash, st->stage_hash, sizeof(lst->stage_hash));
+      lst->nir = st->nir;
+      st->nir = NULL;
+
+      if (si->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+         lst->has_fs_link = true;
+         lst->fs_reads = fs_input_mask(lst->nir);
+         lst->fs_noperspective = pan_nir_collect_noperspective_varyings_fs(lst->nir);
+      } else if (si->stage == VK_SHADER_STAGE_VERTEX_BIT && !has_poly_pre) {
+         const bool nir_hit = st->cache_hit;
+         const uint32_t view_mask = lib->state.mv ? lib->state.mv->view_mask : 0;
+         vs_compute_key(st, layout, view_mask, ~0ull, 0, st->key);
+         if (!stage_lookup(dev, cache, st)) {
+            if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+               result = VK_PIPELINE_COMPILE_REQUIRED;
+               goto fail;
+            }
+            st->lib_nir = lst->nir;
+            result = stage_compile(dev, cache, flags, st, layout, &lib->state, NULL);
+            if (result != VK_SUCCESS)
+               goto fail;
+         }
+         st->cache_hit &= nir_hit;
+         lst->shader = st->shader;
+         st->shader = NULL;
+      }
+      st->duration_ns = os_time_get_nano() - stage_start;
+   }
+
+   lib->base.vk.stages = lib->state.shader_stages;
+   write_feedback(ci->pNext, stages, stage_count, cache_handle != VK_NULL_HANDLE,
+                  os_time_get_nano() - start);
+   for (uint32_t i = 0; i < stage_count; i++)
+      stage_finish(dev, &stages[i]);
+   *out = vk_pipeline_to_handle(&lib->base.vk);
+   return VK_SUCCESS;
+
+fail:
+   for (uint32_t i = 0; i < stage_count; i++)
+      stage_finish(dev, &stages[i]);
+   graphics_pipeline_library_destroy(&dev->vk, &lib->base.vk, alloc);
+   return result;
+}
+
+static VkResult
+create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
+                         const VkGraphicsPipelineCreateInfo *ci,
+                         const VkAllocationCallbacks *alloc, VkPipeline *out)
+{
+   const VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(ci);
+   if (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)
+      return create_graphics_pipeline_library(dev, cache_handle, ci, alloc, out);
+
+   const int64_t start = os_time_get_nano();
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
+   struct vk_pipeline_cache *cache = pick_cache(dev, cache_handle);
+   const VkPipelineLibraryCreateInfoKHR *libs =
+      vk_find_struct_const(ci->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
    struct stage stages[5];
    struct stage *vs = NULL, *fs = NULL, *gs = NULL, *tcs = NULL, *tes = NULL;
    struct mali_gs_shaders *gs_shaders = NULL;
@@ -1110,9 +1434,52 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
 
    *out = VK_NULL_HANDLE;
 
-   if (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)
-      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "graphics pipeline libraries are not supported");
+   struct vk_graphics_pipeline_all_state all;
+   struct vk_graphics_pipeline_state state = {0};
+
+   if (libs) {
+      for (uint32_t i = 0; i < libs->libraryCount; i++) {
+         VK_FROM_HANDLE(vk_pipeline, vp, libs->pLibraries[i]);
+         struct mali_graphics_pipeline_library *lib = mali_graphics_pipeline_library(vp);
+         vk_graphics_pipeline_state_merge(&state, &lib->state);
+         for (uint32_t j = 0; j < lib->stage_count; j++) {
+            const struct mali_lib_stage *lst = &lib->stages[j];
+            struct stage *dst = NULL;
+            switch (lst->stage) {
+            case VK_SHADER_STAGE_VERTEX_BIT:
+               if (!vs) dst = vs = &stages[stage_count++];
+               break;
+            case VK_SHADER_STAGE_FRAGMENT_BIT:
+               if (!fs) dst = fs = &stages[stage_count++];
+               break;
+#if MALI_WITH_POLY && PAN_ARCH >= 10
+            case VK_SHADER_STAGE_GEOMETRY_BIT:
+               if (!gs) dst = gs = &stages[stage_count++];
+               break;
+            case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
+               if (!tcs) dst = tcs = &stages[stage_count++];
+               break;
+            case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
+               if (!tes) dst = tes = &stages[stage_count++];
+               break;
+#endif
+            default:
+               break;
+            }
+            if (!dst)
+               continue;
+            memset(dst, 0, sizeof(*dst));
+            dst->keep_outputs = ~0ull;
+            dst->rs = lst->rs;
+            memcpy(dst->stage_hash, lst->stage_hash, sizeof(dst->stage_hash));
+            dst->lib_nir = lst->nir;
+            dst->lib_shader = lst->shader ? mali_shader_ref(lst->shader) : NULL;
+            dst->has_fs_link = lst->has_fs_link;
+            dst->fs_reads = lst->fs_reads;
+            dst->fs_noperspective = lst->fs_noperspective;
+         }
+      }
+   }
 
    for (uint32_t i = 0; i < ci->stageCount; i++) {
       const VkPipelineShaderStageCreateInfo *si = &ci->pStages[i];
@@ -1120,48 +1487,58 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
          continue;
       switch (si->stage) {
       case VK_SHADER_STAGE_VERTEX_BIT:
-         vs = &stages[stage_count++];
-         stage_init(dev, flags, ci->pNext, si, vs);
+         if (!vs) {
+            vs = &stages[stage_count++];
+            stage_init(dev, flags, ci->pNext, si, vs);
+         }
          break;
       case VK_SHADER_STAGE_FRAGMENT_BIT:
-         fs = &stages[stage_count++];
-         stage_init(dev, flags, ci->pNext, si, fs);
+         if (!fs) {
+            fs = &stages[stage_count++];
+            stage_init(dev, flags, ci->pNext, si, fs);
+         }
          break;
 #if MALI_WITH_POLY && PAN_ARCH >= 10
       case VK_SHADER_STAGE_GEOMETRY_BIT:
-         gs = &stages[stage_count++];
-         stage_init(dev, flags, ci->pNext, si, gs);
+         if (!gs) {
+            gs = &stages[stage_count++];
+            stage_init(dev, flags, ci->pNext, si, gs);
+         }
          break;
       case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
-         tcs = &stages[stage_count++];
-         stage_init(dev, flags, ci->pNext, si, tcs);
+         if (!tcs) {
+            tcs = &stages[stage_count++];
+            stage_init(dev, flags, ci->pNext, si, tcs);
+         }
          break;
       case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
-         tes = &stages[stage_count++];
-         stage_init(dev, flags, ci->pNext, si, tes);
+         if (!tes) {
+            tes = &stages[stage_count++];
+            stage_init(dev, flags, ci->pNext, si, tes);
+         }
          break;
 #endif
       default:
-         return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "shader stage 0x%x is not supported", si->stage);
+         result = vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                            "shader stage 0x%x is not supported", si->stage);
+         goto out;
       }
    }
-   if (!vs)
-      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "graphics pipeline without a vertex shader");
-   if (!tcs != !tes)
-      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "tessellation needs both a control and an evaluation shader");
-   if (tes && gs)
-      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "tessellation with a geometry shader is not supported");
+   if (!vs) {
+      result = vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                         "graphics pipeline without a vertex shader");
+      goto out;
+   }
+   if (!tcs != !tes) {
+      result = vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                         "tessellation needs both a control and an evaluation shader");
+      goto out;
+   }
 
-   struct vk_graphics_pipeline_all_state all;
-   struct vk_graphics_pipeline_state state = {0};
    result = vk_graphics_pipeline_state_fill(&dev->vk, &state, ci, NULL, NULL, 0, &all,
                                             NULL, 0, NULL);
    if (result != VK_SUCCESS)
-      return result;
+      goto out;
 
    /* The vertex shader is specialized on which generic varyings the fragment shader reads (a
     * vertex shader without a fragment stage writes none) and on which of them it
@@ -1183,36 +1560,77 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    struct mesa_blake3 h;
    const uint32_t view_mask = state.mv ? state.mv->view_mask : 0;
 
-   _mesa_blake3_init(&h);
-   _mesa_blake3_update(&h, "vs", 2);
-   _mesa_blake3_update(&h, vs->stage_hash, sizeof(vs->stage_hash));
-   hash_layout(&h, layout);
-   _mesa_blake3_update(&h, &view_mask, sizeof(view_mask));
-   _mesa_blake3_update(&h, &vs->keep_outputs, sizeof(vs->keep_outputs));
-   _mesa_blake3_update(&h, &vs->noperspective, sizeof(vs->noperspective));
-   _mesa_blake3_final(&h, vs->key);
-
-   if (fs) {
-      _mesa_blake3_init(&h);
-      _mesa_blake3_update(&h, "fs", 2);
-      _mesa_blake3_update(&h, fs->stage_hash, sizeof(fs->stage_hash));
-      hash_layout(&h, layout);
-      _mesa_blake3_update(&h, vs->stage_hash, sizeof(vs->stage_hash));
-      if (gs)
-         _mesa_blake3_update(&h, gs->stage_hash, sizeof(gs->stage_hash));
-      if (tes) {
-         _mesa_blake3_update(&h, tcs->stage_hash, sizeof(tcs->stage_hash));
-         _mesa_blake3_update(&h, tes->stage_hash, sizeof(tes->stage_hash));
-      }
-      hash_fs_state(&h, dev, &state);
-      _mesa_blake3_final(&h, fs->key);
-   }
+   vs_compute_key(vs, layout, view_mask, vs->keep_outputs, vs->noperspective, vs->key);
 
 #if MALI_WITH_POLY && PAN_ARCH >= 10
    /* A geometry shader: its shaders are compiled with the vertex
     * shader's, not looked up in the cache (mali_shader.c, "Geometry
     * shaders"); the draw's vertex shader is the rasterization shader. */
-   if (gs) {
+   if (gs && tes) {
+      /* Tessellation with a geometry shader: both sets, compiled each time
+       * (not in the pipeline cache, which keeps one set per key). */
+      gs_shaders = vk_zalloc(&dev->vk.alloc, sizeof(*gs_shaders), 8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      tess_shaders = vk_zalloc(&dev->vk.alloc, sizeof(*tess_shaders), 8,
+                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!gs_shaders || !tess_shaders) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto out;
+      }
+      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+         result = VK_PIPELINE_COMPILE_REQUIRED;
+         goto out;
+      }
+      const int64_t tg_start = os_time_get_nano();
+      _mesa_blake3_init(&h);
+      _mesa_blake3_update(&h, "tg", 2);
+      _mesa_blake3_update(&h, vs->stage_hash, sizeof(vs->stage_hash));
+      _mesa_blake3_update(&h, tcs->stage_hash, sizeof(tcs->stage_hash));
+      _mesa_blake3_update(&h, tes->stage_hash, sizeof(tes->stage_hash));
+      _mesa_blake3_update(&h, gs->stage_hash, sizeof(gs->stage_hash));
+      hash_layout(&h, layout);
+      _mesa_blake3_update(&h, &view_mask, sizeof(view_mask));
+      const uint32_t patch_size =
+         state.ts && !BITSET_TEST(state.dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS)
+            ? state.ts->patch_control_points
+            : 0;
+      _mesa_blake3_update(&h, &patch_size, sizeof(patch_size));
+      _mesa_blake3_update(&h, &vs->noperspective, sizeof(vs->noperspective));
+      _mesa_blake3_final(&h, gs->key);
+      memcpy(tes->key, gs->key, sizeof(gs->key));
+      result = stage_to_nir(dev, flags, vs);
+      if (result == VK_SUCCESS)
+         result = stage_to_nir(dev, flags, tcs);
+      if (result == VK_SUCCESS)
+         result = stage_to_nir(dev, flags, tes);
+      if (result == VK_SUCCESS)
+         result = stage_to_nir(dev, flags, gs);
+      if (result != VK_SUCCESS)
+         goto out;
+      const struct mali_shader_compile_info vs_info = {
+         .nir = vs->nir, .rs = &vs->rs, .layout = layout, .state = &state,
+      };
+      const struct mali_shader_compile_info tcs_info = {
+         .nir = tcs->nir, .rs = &tcs->rs, .layout = layout, .state = &state,
+      };
+      const struct mali_shader_compile_info tes_info = {
+         .nir = tes->nir, .rs = &tes->rs, .layout = layout, .state = &state,
+      };
+      const struct mali_shader_compile_info gs_info = {
+         .nir = gs->nir, .rs = &gs->rs, .layout = layout, .state = &state,
+         .noperspective = vs->noperspective,
+      };
+      vs->nir = tcs->nir = tes->nir = gs->nir = NULL;
+      result = MALI_PER_ARCH(shader_compile_tess_gs)(dev, &vs_info, &tcs_info, &tes_info, &gs_info,
+                                                     gs->key, tess_shaders, gs_shaders);
+      if (result != VK_SUCCESS)
+         goto out;
+      vs->shader = mali_shader_ref(gs_shaders->rast);
+      MALI_PER_ARCH(meta_tess_warm)(dev, tess_shaders->mode == TESS_PRIMITIVE_ISOLINES ? 0
+                                         : tess_shaders->mode == TESS_PRIMITIVE_QUADS ? 2
+                                                                                      : 1);
+      gs->duration_ns = os_time_get_nano() - tg_start;
+   } else if (gs) {
       gs_shaders = vk_zalloc(&dev->vk.alloc, sizeof(*gs_shaders), 8,
                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!gs_shaders) {
@@ -1330,9 +1748,31 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
       tes->duration_ns = os_time_get_nano() - tess_start;
    } else
 #endif
-   stage_lookup(dev, cache, vs);
-   if (fs)
+   {
+      stage_lookup(dev, cache, vs);
+      if (!vs->shader && vs->lib_shader && vs->noperspective == 0 &&
+          !(flags & VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT)) {
+         vs->shader = mali_shader_ref(vs->lib_shader);
+      }
+   }
+   if (fs && vs->shader) {
+      const uint64_t vs_keep = (vs->shader == vs->lib_shader) ? ~0ull : vs->keep_outputs;
+      _mesa_blake3_init(&h);
+      _mesa_blake3_update(&h, "fs", 2);
+      _mesa_blake3_update(&h, fs->stage_hash, sizeof(fs->stage_hash));
+      hash_layout(&h, layout);
+      _mesa_blake3_update(&h, vs->stage_hash, sizeof(vs->stage_hash));
+      _mesa_blake3_update(&h, &vs_keep, sizeof(vs_keep));
+      if (gs)
+         _mesa_blake3_update(&h, gs->stage_hash, sizeof(gs->stage_hash));
+      if (tes) {
+         _mesa_blake3_update(&h, tcs->stage_hash, sizeof(tcs->stage_hash));
+         _mesa_blake3_update(&h, tes->stage_hash, sizeof(tes->stage_hash));
+      }
+      hash_fs_state(&h, dev, &state);
+      _mesa_blake3_final(&h, fs->key);
       stage_lookup(dev, cache, fs);
+   }
 
    if ((flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) &&
        (!vs->shader || (fs && !fs->shader))) {
@@ -1346,9 +1786,29 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
          goto out;
    }
    if (fs && !fs->shader) {
-      result = stage_compile(dev, cache, flags, fs, layout, &state, vs->shader);
-      if (result != VK_SUCCESS)
-         goto out;
+      if (!vs->lib_shader || vs->shader != vs->lib_shader) {
+         const uint64_t vs_keep = vs->keep_outputs;
+         _mesa_blake3_init(&h);
+         _mesa_blake3_update(&h, "fs", 2);
+         _mesa_blake3_update(&h, fs->stage_hash, sizeof(fs->stage_hash));
+         hash_layout(&h, layout);
+         _mesa_blake3_update(&h, vs->stage_hash, sizeof(vs->stage_hash));
+         _mesa_blake3_update(&h, &vs_keep, sizeof(vs_keep));
+         if (gs)
+            _mesa_blake3_update(&h, gs->stage_hash, sizeof(gs->stage_hash));
+         if (tes) {
+            _mesa_blake3_update(&h, tcs->stage_hash, sizeof(tcs->stage_hash));
+            _mesa_blake3_update(&h, tes->stage_hash, sizeof(tes->stage_hash));
+         }
+         hash_fs_state(&h, dev, &state);
+         _mesa_blake3_final(&h, fs->key);
+         stage_lookup(dev, cache, fs);
+      }
+      if (!fs->shader) {
+         result = stage_compile(dev, cache, flags, fs, layout, &state, vs->shader);
+         if (result != VK_SUCCESS)
+            goto out;
+      }
    }
    /* The vertex shader multiplies by W every varying the compiled fragment
     * shader divides by W. */
@@ -1445,6 +1905,11 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
       graphics_pipeline_destroy(&dev->vk, &p->base.vk, alloc);
       goto out;
    }
+   /* Robust vertex input (robustBufferAccess, or the pipeline's
+    * robustness): the v9 draw keeps its index reads inside the bound
+    * index buffer (mali_jm_cmd_draw.c draw_clamped). */
+   p->bind.robust_indices =
+      vs->rs.vertex_inputs != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
 
    *out = vk_pipeline_to_handle(&p->base.vk);
    result = VK_SUCCESS;
@@ -1491,6 +1956,8 @@ create_compute_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    _mesa_blake3_init(&h);
    _mesa_blake3_update(&h, "cs", 2);
    _mesa_blake3_update(&h, cs.stage_hash, sizeof(cs.stage_hash));
+   if (!(flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR))
+      _mesa_blake3_update(&h, "zero-base", sizeof("zero-base") - 1);
    hash_layout(&h, layout);
    _mesa_blake3_final(&h, cs.key);
 

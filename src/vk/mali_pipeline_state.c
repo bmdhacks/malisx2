@@ -776,6 +776,21 @@ draw_mode(enum mesa_prim prim)
       return MALI_DRAW_MODE_TRIANGLE_STRIP;
    case MESA_PRIM_TRIANGLE_FAN:
       return MALI_DRAW_MODE_TRIANGLE_FAN;
+#if PAN_ARCH >= 9
+   /* An adjacency topology with no geometry shader draws its primitives
+    * and skips the adjacent vertices; the tiler has a mode for each
+    * (panvk's CSF path maps them the same way). Only the command-stream
+    * frontend offers geometryShader, which the topology needs; v7 has no
+    * such modes. */
+   case MESA_PRIM_LINES_ADJACENCY:
+      return MALI_DRAW_MODE_LINES_ADJACENCY;
+   case MESA_PRIM_LINE_STRIP_ADJACENCY:
+      return MALI_DRAW_MODE_LINE_STRIP_ADJACENCY;
+   case MESA_PRIM_TRIANGLES_ADJACENCY:
+      return MALI_DRAW_MODE_TRIANGLES_ADJACENCY;
+   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
+      return MALI_DRAW_MODE_TRIANGLE_STRIP_ADJACENCY;
+#endif
    default:
       return MALI_DRAW_MODE_NONE;
    }
@@ -944,9 +959,11 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
           * the evaluation shader's vertex order (it does not read
           * poly_tess_params.ccw), so the front face follows the vertex order
           * and the domain origin here instead, as on Asahi
-          * (hk_cmd_draw.c): each turns the triangles over. Tessellation
-          * never comes with a geometry shader here (mali_pipeline.c). */
-         if (in->has_tess)
+          * (hk_cmd_draw.c): each turns the triangles over. With a geometry
+          * shader, the evaluation shader runs as a compute shader that reads
+          * the tessellator's indices in the evaluation shader's order
+          * (poly_load_tes_index), so the triangles are in order already. */
+         if (in->has_tess && !in->has_gs)
             cfg.front_face_ccw ^=
                in->tess_ccw ^ (in->dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
 #endif
@@ -1042,12 +1059,18 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
 #else
    /* v7: the Primitive section of the Tiler job; word 0 is the flags, with
     * no rotation, index override or layer bits. The draw sets the index
-    * type and the pass's first_provoking_vertex bit in it. */
+    * type in it. */
    struct mali_primitive_packed tiler;
    pan_pack(&tiler, PRIMITIVE, cfg) {
       /* panvk_emit_tiler_primitive: the tiler's task split, and the
        * primitive index written back for a fragment shader that reads it. */
       cfg.job_task_split = 6;
+      /* The provoking vertex is per draw on v7, so each pipeline has its
+       * own mode (provokingVertexModePerPipeline). Lines take it from this
+       * bit too: the Draw descriptor's Flat Shading Vertex stays set for
+       * them (above, as panvk does), and the CTS's first- and last-vertex
+       * line cases pass on the G52 with that pair. */
+      cfg.first_provoking_vertex = rs->provoking_vertex != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
       cfg.primitive_index_writeback = fs_reads_prim_id;
       /* The counts are per draw and only word 0 is kept; the packer
        * stores the index count minus one and asserts it is at least 1. */
@@ -1081,9 +1104,9 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
 #endif
 #if PAN_ARCH >= 10
       cfg.view_mask = in->view_mask;
-#else
-      assert(!in->view_mask);
 #endif
+      /* v7, v9: no view mask in the tiler; a multiview draw is one draw
+       * per view (mali_jm_cmd_draw.c, mali_jm_cmd_draw_v7.c). */
    }
    out->tiler_flags = tiler.opaque[0];
 

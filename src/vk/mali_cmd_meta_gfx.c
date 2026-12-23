@@ -118,10 +118,11 @@ out_type(enum mali_meta_fs_type t)
 
 /* A texture instruction reading texture `tex` with sampler 0: entries
  * 1 + tex and 0 of resource table 0, or on v7 entries tex and 0 of the
- * draw's or dispatch's Texture and Sampler tables. */
+ * draw's or dispatch's Texture and Sampler tables. txf_ms takes the sample
+ * index `sample` where the others take a level of detail. */
 static nir_def *
-tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
-       nir_alu_type type)
+tex_op_ms(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
+          nir_alu_type type, nir_def *sample)
 {
 #if PAN_ARCH < 9
    nir_tex_instr *t = nir_tex_instr_create(b->shader, 2);
@@ -129,7 +130,7 @@ tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
    nir_tex_instr *t = nir_tex_instr_create(b->shader, 4);
 #endif
    t->op = op;
-   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t->sampler_dim = op == nir_texop_txf_ms ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
    t->is_array = array;
    t->dest_type = type;
 #if PAN_ARCH < 9
@@ -140,8 +141,11 @@ tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
 #endif
    t->coord_components = coord->num_components;
    t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
-   t->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, op == nir_texop_txf ? nir_imm_int(b, 0)
-                                                                         : nir_imm_float(b, 0.0f));
+   if (op == nir_texop_txf_ms)
+      t->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index, sample);
+   else
+      t->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, op == nir_texop_txf ? nir_imm_int(b, 0)
+                                                                            : nir_imm_float(b, 0.0f));
 #if PAN_ARCH >= 9
    /* Valhall takes complete handles as sources (pan_nir_lower_tex.c). */
    t->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
@@ -155,10 +159,83 @@ tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
 }
 
 static nir_def *
+tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
+       nir_alu_type type)
+{
+   return tex_op_ms(b, op, tex, coord, array, type, NULL);
+}
+
+static nir_def *
+fetch_coord(nir_builder *b, nir_def *xy, nir_def *layer)
+{
+   return layer ? nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1), layer) : xy;
+}
+
+static nir_def *
 fetch(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, nir_alu_type type)
 {
-   nir_def *c = layer ? nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1), layer) : xy;
-   return tex_op(b, nir_texop_txf, tex, c, layer != NULL, type);
+   return tex_op(b, nir_texop_txf, tex, fetch_coord(b, xy, layer), layer != NULL, type);
+}
+
+/* Sample `sample` of a multisampled texture at (x, y, layer). */
+static nir_def *
+fetch_ms(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, nir_def *sample,
+         nir_alu_type type)
+{
+   return tex_op_ms(b, nir_texop_txf_ms, tex, fetch_coord(b, xy, layer), layer != NULL, type,
+                    sample);
+}
+
+/* The 1 << ms_log2 samples of a multisampled texture at (x, y, layer)
+ * resolved with `mode` (VkResolveModeFlagBits): sample 0, their average,
+ * minimum or maximum, as floats or (stencil, integer colour) unsigned. */
+static nir_def *
+resolve_samples(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, unsigned ms_log2,
+                VkResolveModeFlagBits mode, nir_alu_type type)
+{
+   const bool fl = type == nir_type_float32;
+   nir_def *v = fetch_ms(b, tex, xy, layer, nir_imm_int(b, 0), type);
+   if (mode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
+      return v;
+   for (unsigned i = 1; i < (1u << ms_log2); i++) {
+      nir_def *s = fetch_ms(b, tex, xy, layer, nir_imm_int(b, i), type);
+      switch (mode) {
+      case VK_RESOLVE_MODE_AVERAGE_BIT: v = nir_fadd(b, v, s); break;
+      case VK_RESOLVE_MODE_MIN_BIT: v = fl ? nir_fmin(b, v, s) : nir_umin(b, v, s); break;
+      case VK_RESOLVE_MODE_MAX_BIT: v = fl ? nir_fmax(b, v, s) : nir_umax(b, v, s); break;
+      default: UNREACHABLE("resolve mode");
+      }
+   }
+   if (mode == VK_RESOLVE_MODE_AVERAGE_BIT)
+      v = nir_fmul_imm(b, v, 1.0 / (1u << ms_log2));
+   return v;
+}
+
+/* RESOLVE: inside the area the source texture `tex` resolved at the
+ * fragment's position + copy_delta; outside, texture tex + 1 (the target
+ * itself) where it is. */
+static nir_def *
+resolve_or_keep(nir_builder *b, const struct mali_meta_fs_key *key, unsigned tex, nir_def *xy,
+                nir_def *layer, nir_def *inside, VkResolveModeFlagBits mode, nir_alu_type type)
+{
+   nir_def *delta = push_load(b, 2, 32, offsetof(struct mali_meta_fs_push, copy_delta));
+   nir_def *r = resolve_samples(b, tex, nir_iadd(b, xy, delta), layer, key->ms_log2, mode, type);
+   return nir_bcsel(b, inside, r, fetch(b, tex + 1, xy, layer, type));
+}
+
+/* A preload's fetch of the target it loads: with samples, the sample the
+ * invocation runs for (so the shader runs per sample). */
+static nir_def *
+fetch_target(nir_builder *b, const struct mali_meta_fs_key *key, unsigned tex, nir_def *xy,
+             nir_def *layer, nir_alu_type type)
+{
+   if (key->ms_log2) {
+      /* What spirv_to_nir sets for SampleId: the shader runs per sample
+       * (pan_shader_info fs.sample_shading). */
+      b->shader->info.fs.uses_sample_shading = true;
+      return fetch_ms(b, tex, xy, layer, nir_load_sample_id(b), type);
+   }
+   return fetch(b, tex, xy, layer, type);
 }
 
 static void
@@ -323,14 +400,21 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
 
    nir_def *fc = nir_load_frag_coord(b);
    nir_def *pos = nir_trim_vector(b, fc, 2);
-   nir_def *xy = nir_f2i32(b, pos);
 #if PAN_ARCH < 9
+   /* The linear-buffer framebuffer of COPY_OUT starts at pixel (0, 0).
+    * Its texture path can use the preloaded unsigned pixel coordinates. */
+   const bool pixel_copy = key->rt_op[0] == MALI_META_FS_COPY_OUT && key->copy_src_tex &&
+                           !key->copy_src_fmt;
+   nir_def *xy = pixel_copy ? nir_u2u32(b, nir_load_pixel_coord(b)) : nir_f2i32(b, pos);
+   if (pixel_copy)
+      BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD);
    /* v7 has no frame argument: the frame shader Draws of layer l carry l in
     * their push constants (panvk_vX_cmd_frame_shaders.c
     * panvk_fb_sysvals.layer_id). */
    nir_def *layer =
       key->layered ? push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, layer)) : NULL;
 #else
+   nir_def *xy = nir_f2i32(b, pos);
    nir_def *layer = key->layered ? nir_load_layer_id(b) : NULL;
 #endif
 
@@ -341,9 +425,11 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
                    key->rt_op[i] == MALI_META_FS_BLIT ||
                    key->rt_op[i] == MALI_META_FS_COPY ||
                    key->rt_op[i] == MALI_META_FS_COPY_OUT ||
-                   key->rt_op[i] == MALI_META_FS_STORE;
+                   key->rt_op[i] == MALI_META_FS_STORE ||
+                   key->rt_op[i] == MALI_META_FS_RESOLVE;
    need_area |= key->z_op == MALI_META_FS_CLEAR_IN_AREA ||
-                key->s_op == MALI_META_FS_CLEAR_IN_AREA;
+                key->s_op == MALI_META_FS_CLEAR_IN_AREA ||
+                key->z_op == MALI_META_FS_RESOLVE || key->s_op == MALI_META_FS_RESOLVE;
 #if PAN_ARCH < 9
    need_area |= key->z_op == MALI_META_FS_BLIT || key->s_op == MALI_META_FS_BLIT ||
                 key->z_op == MALI_META_FS_COPY;
@@ -351,10 +437,13 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
    if (need_area) {
       nir_def *area = push_load(b, 4, 32, offsetof(struct mali_meta_fs_push, area));
       nir_def *x = nir_channel(b, xy, 0), *y = nir_channel(b, xy, 1);
-      inside = nir_iand(b, nir_iand(b, nir_ige(b, x, nir_channel(b, area, 0)),
-                                    nir_ige(b, y, nir_channel(b, area, 1))),
-                        nir_iand(b, nir_ige(b, nir_channel(b, area, 2), x),
-                                 nir_ige(b, nir_channel(b, area, 3), y)));
+      inside = nir_iand(b, nir_ige(b, nir_channel(b, area, 2), x),
+                           nir_ige(b, nir_channel(b, area, 3), y));
+#if PAN_ARCH < 9
+      if (!pixel_copy)
+#endif
+         inside = nir_iand(b, inside, nir_iand(b, nir_ige(b, x, nir_channel(b, area, 0)),
+                                                  nir_ige(b, y, nir_channel(b, area, 1))));
    }
 
    unsigned tex = 0;
@@ -402,13 +491,22 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       nir_def *v;
       switch (op) {
       case MALI_META_FS_LOAD:
-         v = fetch(b, tex++, xy, layer, type);
+         v = fetch_target(b, key, tex++, xy, layer, type);
          break;
       case MALI_META_FS_CLEAR:
          v = clear;
          break;
       case MALI_META_FS_CLEAR_IN_AREA:
-         v = nir_bcsel(b, inside, clear, fetch(b, tex++, xy, layer, type));
+         v = nir_bcsel(b, inside, clear, fetch_target(b, key, tex++, xy, layer, type));
+         break;
+      case MALI_META_FS_RESOLVE:
+         /* Vulkan resolves float and normalized colour by the average,
+          * integer colour by sample 0. */
+         v = resolve_or_keep(b, key, tex, xy, layer, inside,
+                             type == nir_type_float32 ? VK_RESOLVE_MODE_AVERAGE_BIT
+                                                      : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+                             type);
+         tex += 2;
          break;
       case MALI_META_FS_BLIT: {
          nir_def *uv = blit_coord(b, pos, layer);
@@ -493,13 +591,17 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       nir_pop_if(b, NULL);
       store_out(b, FRAG_RESULT_DEPTH, glsl_float_type(), nir_if_phi(b, in, out));
       tex += key->copy_src_tex ? 2 : 1;
-   } else if (key->z_op != MALI_META_FS_NONE) {
+   } else if (key->z_op == MALI_META_FS_RESOLVE) {
 #else
-   if (key->z_op != MALI_META_FS_NONE) {
+   if (key->z_op == MALI_META_FS_RESOLVE) {
 #endif
+      nir_def *v = resolve_or_keep(b, key, tex, xy, layer, inside, key->z_mode, nir_type_float32);
+      store_out(b, FRAG_RESULT_DEPTH, glsl_float_type(), nir_channel(b, v, 0));
+      tex += 2;
+   } else if (key->z_op != MALI_META_FS_NONE) {
       nir_def *clear = push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, clear_depth));
       nir_def *v = key->z_op == MALI_META_FS_CLEAR ? clear :
-                   nir_channel(b, fetch(b, tex++, xy, layer, nir_type_float32), 0);
+                   nir_channel(b, fetch_target(b, key, tex++, xy, layer, nir_type_float32), 0);
       if (key->z_op == MALI_META_FS_CLEAR_IN_AREA)
          v = nir_bcsel(b, inside, clear, v);
       store_out(b, FRAG_RESULT_DEPTH, glsl_float_type(), v);
@@ -509,19 +611,29 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       store_out(b, FRAG_RESULT_STENCIL, glsl_int_type(),
                 blit_zs(b, tex, pos, xy, layer, inside, nir_type_uint32));
       tex += 2;
-   } else if (key->s_op != MALI_META_FS_NONE) {
+   } else if (key->s_op == MALI_META_FS_RESOLVE) {
 #else
-   if (key->s_op != MALI_META_FS_NONE) {
+   if (key->s_op == MALI_META_FS_RESOLVE) {
 #endif
+      nir_def *v = resolve_or_keep(b, key, tex, xy, layer, inside, key->s_mode, nir_type_uint32);
+      store_out(b, FRAG_RESULT_STENCIL, glsl_int_type(), nir_channel(b, v, 0));
+      tex += 2;
+   } else if (key->s_op != MALI_META_FS_NONE) {
       nir_def *clear = push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, clear_stencil));
       nir_def *v = key->s_op == MALI_META_FS_CLEAR ? clear :
-                   nir_channel(b, fetch(b, tex++, xy, layer, nir_type_uint32), 0);
+                   nir_channel(b, fetch_target(b, key, tex++, xy, layer, nir_type_uint32), 0);
       if (key->s_op == MALI_META_FS_CLEAR_IN_AREA)
          v = nir_bcsel(b, inside, clear, v);
       store_out(b, FRAG_RESULT_STENCIL, glsl_int_type(), v);
    }
 
    return b->shader;
+}
+
+nir_shader *
+MALI_PER_ARCH(meta_fs_nir)(struct mali_device *dev, const struct mali_meta_fs_key *key)
+{
+   return build_fs(dev, key);
 }
 
 const struct mali_shader *
@@ -552,7 +664,7 @@ MALI_PER_ARCH(meta_fs_get)(struct mali_cmd_buffer *cmd, const struct mali_meta_f
    }
    if (mg && !s && mg->count < mg->cap) {
       nir_shader *nir = build_fs(dev, key);
-      MALI_PER_ARCH(shader_preprocess)(dev, nir);
+      MALI_PER_ARCH(shader_preprocess)(dev, nir, true);
 
       const struct vk_pipeline_robustness_state rs = {
          .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
@@ -681,7 +793,9 @@ v7_meta_rsd(struct mali_cmd_buffer *cmd, const struct mali_shader *fs,
       cfg.shader.sampler_count = 1;
 
       cfg.multisample_misc.sample_mask = 0xffff;
-      cfg.multisample_misc.multisample_enable = false;
+      /* In a multisampled pass every sample the rectangle covers; a shader
+       * that reads its sample runs per sample (mali_v7_rsd_shader). */
+      cfg.multisample_misc.multisample_enable = r->samples > 1;
       cfg.multisample_misc.depth_function = MALI_FUNC_ALWAYS;
       cfg.multisample_misc.depth_write_mask = key->z_op != MALI_META_FS_NONE;
 
@@ -936,7 +1050,10 @@ MALI_PER_ARCH(meta_fs_dcd)(struct mali_cmd_buffer *cmd, const struct mali_shader
       cfg.flags_0.allow_forward_pixel_to_kill = frame_shader && !zs;
       cfg.flags_0.allow_forward_pixel_to_be_killed = true;
       cfg.flags_0.clean_fragment_write = frame_shader;
-      cfg.flags_0.multisample_enable = false;
+      /* In a multisampled pass every sample the rectangle covers; a shader
+       * that reads its sample runs per sample, as panvk's frame shaders. */
+      cfg.flags_0.multisample_enable = r->samples > 1;
+      cfg.flags_0.evaluate_per_sample = fs->info.fs.sample_shading;
       cfg.flags_0.occlusion_query = MALI_OCCLUSION_MODE_DISABLED;
       cfg.flags_1.sample_mask = 0xffff;
       cfg.flags_1.render_target_mask = written;
@@ -1306,7 +1423,7 @@ MALI_PER_ARCH(meta_copy_shader)(struct mali_cmd_buffer *cmd, const struct mali_m
       s = mg->copy[key->wide != 0][key->kind][slot];
       if (!s) {
          nir_shader *nir = MALI_PER_ARCH(meta_copy_nir)(dev, key);
-         MALI_PER_ARCH(shader_preprocess)(dev, nir);
+         MALI_PER_ARCH(shader_preprocess)(dev, nir, true);
          const struct vk_pipeline_robustness_state rs = {
             .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
             .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
@@ -1353,6 +1470,8 @@ fs_type(enum pipe_format f)
  * needed. The back half's cmd_run_fullscreen draws it: RUN_FULLSCREEN on
  * v11, one Fullscreen job per layer on v9. v7 has no Fullscreen job:
  * mali_v7_cmd_meta_quads draws the rectangle as one Tiler job per layer.
+ * In a multiview pass a rectangle's layers are the pass's views (Vulkan:
+ * its base layer is 0 and its count 1), so it is drawn once per view.
  */
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
@@ -1411,6 +1530,11 @@ MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attac
       return;
    }
    for (uint32_t i = 0; i < rectCount; i++) {
+      if (unlikely(r->desc.view_mask)) {
+         u_foreach_bit(view, r->desc.view_mask)
+            mali_v7_cmd_meta_quads(cmd, &tmpl, &pRects[i].rect, view, 1, true);
+         continue;
+      }
       mali_v7_cmd_meta_quads(cmd, &tmpl, &pRects[i].rect, pRects[i].baseArrayLayer,
                              pRects[i].layerCount, true);
    }
@@ -1423,6 +1547,11 @@ MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attac
    }
 
    for (uint32_t i = 0; i < rectCount; i++) {
+      if (unlikely(r->desc.view_mask)) {
+         u_foreach_bit(view, r->desc.view_mask)
+            MALI_PER_ARCH(cmd_run_fullscreen)(cmd, dcd.gpu, &pRects[i].rect, view, 1);
+         continue;
+      }
       MALI_PER_ARCH(cmd_run_fullscreen)(cmd, dcd.gpu, &pRects[i].rect, pRects[i].baseArrayLayer,
                                         pRects[i].layerCount);
    }

@@ -203,6 +203,7 @@ mali_compute_task_axis(const struct mali_thread_props *tp, const struct mali_sha
  */
 static inline uint64_t
 mali_compute_fau(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
+                 const struct mali_desc_state *desc,
 #if PAN_ARCH < 9
                  const struct mali_v7_desc_tables *t,
 #endif
@@ -233,6 +234,24 @@ mali_compute_fau(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
    if (t)
       mali_v7_desc_sysvals(t, cs, sv.v7_desc.sets);
 #endif
+
+   for (unsigned i = 0; i < cs->desc.static_ssbo_count; ++i) {
+      const uint32_t h = cs->desc.static_ssbo_map[i];
+      const unsigned idx = MALI_COPY_DESC_HANDLE_SET(h);
+      const unsigned slot = MALI_COPY_DESC_HANDLE_INDEX(h);
+      const struct mali_descriptor_set *set = desc && idx < MALI_MAX_SETS ? desc->sets[idx] : NULL;
+      if (!set || slot >= set->desc_count || !set->cpu)
+         continue;
+#if PAN_ARCH < 9
+      const uint8_t *slots = set->host ? set->host : set->cpu;
+      const uint8_t *entry = slots + (size_t)slot * MALI_DESCRIPTOR_SIZE;
+      memcpy(sv.v7_desc.static_ssbos[i], entry, sizeof(sv.v7_desc.static_ssbos[i]));
+#else
+      const int size_idx = mali_ssbo_size_index(set->layout, slot);
+      if (size_idx >= 0)
+         sv.static_ssbo_sizes[i] = set->ssbo_sizes[size_idx];
+#endif
+   }
 
    uint64_t pc[MALI_MAX_PUSH_CONST_FAUS];
    memset(pc, 0, sizeof(pc));
@@ -480,6 +499,43 @@ mali_compute_tsd(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
 /* ---------------------------------------------------------------------- */
 /* Graphics: FAU (the block itself is mali_cmd_gfx_fau, in mali_cmd_state.c) */
 
+/*
+ * What vkCmdDrawRunARMSX2 builds once for the groups of a run
+ * (gfx.draw.run, on the entry's stack). Nothing a run records changes the
+ * viewport, the pass, the push constants or anything else a FAU block is
+ * built from beyond the blend constants, the draw parameters, the blend
+ * descriptors and the dynamic offsets, so:
+ *
+ *  - each shader's FAU block is built in full once (fau[].words), and a
+ *    group's block is that copy with its sysval words read again from the
+ *    group's sysvals, its own address, its dynamic offsets and the
+ *    shader's immediates written as the full build writes them
+ *    (mali_cmd_state.c cmd_gfx_fau).
+ *
+ * Every block is the one the ordinary build makes, word for word.
+ */
+#define MALI_DRAW_RUN_FAUS 16
+#define MALI_DRAW_RUN_IMMS 32
+
+struct mali_draw_run_fau {
+   const struct mali_shader *s;
+   /* The block's first sysval_count words are sysval words sysval_word[]. */
+   uint32_t sysval_count;
+   uint8_t sysval_word[MALI_FAU_WORD_COUNT];
+   /* The shader's immediates: 32-bit half imm_half[i] (word * 2 + high)
+    * holds imm_value[i]. A shader with more than MALI_DRAW_RUN_IMMS is
+    * built in full every time. */
+   uint32_t imm_count;
+   uint8_t imm_half[MALI_DRAW_RUN_IMMS];
+   uint32_t imm_value[MALI_DRAW_RUN_IMMS];
+   uint64_t words[MALI_FAU_WORD_COUNT];
+};
+
+struct mali_draw_run_cache {
+   uint32_t fau_count;
+   struct mali_draw_run_fau fau[MALI_DRAW_RUN_FAUS];
+};
+
 /* The sysvals every graphics stage of the current draw sees. */
 static inline void
 mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals *sv)
@@ -504,12 +560,13 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
    sv->vs.first_vertex = d->first_vertex;
    sv->vs.base_instance = d->base_instance;
    sv->draw_id = d->draw_id;
+#if PAN_ARCH < 10
+   sv->view_index = d->view_index;
+#endif
    sv->vs.viewport_pass = d->vp_pass;
    sv->vs.provoking_last =
       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
-   sv->poly.vertex_params = d->poly_vertex_params;
-   sv->poly.geometry_params = d->poly_geometry_params;
-   sv->poly.tess_params = d->poly_tess_params;
+   sv->draw = d->sysvals;
 #if PAN_ARCH >= 9
    /* On v7 these words are v7_desc.sets, which the v7 draw fills: BLEND
     * reads the Blend descriptors from the blend FAU slots (mali_shader.h). */
@@ -649,6 +706,36 @@ mali_gfx_res_table(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
       return 0;
    mali_gfx_pack_res_table(s, desc, drv, drv_count, count, t.cpu);
    return t.gpu | count;
+}
+
+/* Byte offset in a shader's FAU block of the word holding first_vertex
+ * and base_instance, -1 if the shader reads neither (indirect draws,
+ * mali_cmd_draw_indirect.c and mali_cmd_draw_poly.c). */
+static inline int
+vs_draw_sysval_offset(const struct mali_shader *vs)
+{
+   const unsigned w = offsetof(struct mali_graphics_sysvals, vs.first_vertex) / MALI_FAU_WORD_SIZE;
+   if (!BITSET_TEST(vs->fau.used_sysvals, w))
+      return -1;
+   unsigned rank = 0;
+   for (unsigned i = 0; i < w; i++)
+      rank += BITSET_TEST(vs->fau.used_sysvals, i);
+   return rank * MALI_FAU_WORD_SIZE;
+}
+
+/* The per-instance attributes whose offset depends on firstInstance. */
+static inline uint32_t
+instance_attribs(const struct mali_gfx_draw_state *d)
+{
+   const struct vk_vertex_input_state *vi = d->vi;
+   uint32_t mask = 0;
+   u_foreach_bit(i, vi->attributes_valid & BITFIELD_MASK(MALI_MAX_VS_ATTRIBS)) {
+      const uint32_t binding = vi->attributes[i].binding;
+      if (vi->bindings[binding].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE &&
+          d->vi_strides[binding])
+         mask |= BITFIELD_BIT(i);
+   }
+   return mask;
 }
 
 /* One vertex attribute (panvk emit_vs_attrib). */
@@ -1239,7 +1326,8 @@ mali_gfx_dyn_bake_dirty(const struct vk_dynamic_graphics_state *dyn)
 }
 
 /* Whether a draw reaches the rasterizer. A pipeline with rasterizer discard
- * (static, or set dynamically) makes a draw that nothing can observe on v9
+ * (static, or set dynamically), or whose last pre-rasterization stage
+ * writes no position, makes a draw that nothing can observe on v9
  * and v11: the vertex shader writes no descriptor-bound memory
  * (vertexPipelineStoresAndAtomics is off; a store through a buffer device
  * address is lost with the draw), there is no transform feedback or
@@ -1252,8 +1340,8 @@ static inline bool
 mali_gfx_discards(const struct mali_cmd_buffer *cmd)
 {
    const struct mali_gfx_bind *bd = &cmd->gfx.draw.pipeline->bind;
-   return unlikely(bd->dynamic ? cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable
-                               : bd->discard);
+   return unlikely(bd->discard) ||
+          unlikely(bd->dynamic && cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable);
 }
 
 /* Dynamic states this driver reads at draw time, per dirty group. */
@@ -1385,58 +1473,54 @@ mali_gfx_update_dirty(struct mali_cmd_buffer *cmd, const struct mali_draw_info *
 
    mali_gfx_collect_dynamic_dirty(cmd);
 
-   /* The pass's provoking-vertex mode (provokingVertexModePerPipeline is
-    * false): take it from the first app pipeline bound in the pass,
-    * before the tiler context or framebuffer descriptors are built. Read
-    * the pipeline's own copy, not cmd->vk.dynamic_graphics_state -- a
-    * pipeline with no dynamic state (every ARMSX2 pipeline) never copies
-    * this into it, since nothing else here reads it from there.
-    *
-    * Only an app draw reaches this (a full-screen draw -- a clear, the
-    * in-pass primitive barrier -- calls cmd_render_tiler directly, never
-    * this function; cmd_run_fullscreen's own comment says why it does
-    * not need a mode). One of those may have already built the tiler
-    * context, with the default, before any app pipeline said otherwise;
-    * fix it up now that this is the first time we know. */
-   const bool pv_first =
-      p->state.rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
-   if (!r->first_provoking_vertex_set) {
-      r->first_provoking_vertex = pv_first;
-      r->first_provoking_vertex_set = true;
-      if (r->tiler)
-         MALI_PER_ARCH(cmd_render_tiler_set_provoking_vertex)(cmd);
-   } else {
-      assert(r->first_provoking_vertex == pv_first);
+   /* One test for the draws that have something to do here beyond the
+    * usual (MALI_GFX_SLOW_*): a pipeline with dynamic state repacks its
+    * words; a geometry or tessellation pipeline puts its provoking-vertex
+    * mode where its lowering's system value reads it; the pass's first app
+    * draw sets the pass's provoking-vertex mode, and on v9 and later a draw
+    * that depends on the provoking vertex in a mode the pass has not fixed
+    * fixes it or splits the pass (mali_fb_provoking). Before
+    * cmd_render_tiler, which a split must precede. A pipeline without any
+    * of these, or whose flat mode is the one the pass fixed, costs the one
+    * test. Only an app draw reaches this: a full-screen draw (a clear,
+    * the in-pass primitive barrier) calls cmd_render_tiler directly
+    * (cmd_run_fullscreen says why it needs no mode). */
+   const struct mali_gfx_baked *dbk = NULL;
+   const uint32_t slow = bd->slow & d->slow_mask;
+   if (unlikely(slow)) {
+      if ((slow & MALI_GFX_SLOW_PV) && !MALI_PER_ARCH(fb_provoking)(cmd))
+         return false;
+      if (slow & MALI_GFX_SLOW_POLY)
+         cmd->vk.dynamic_graphics_state.rs.provoking_vertex = p->state.rs.provoking_vertex;
+      if (bd->dynamic) {
+         if (d->dirty & MALI_GFX_DIRTY_PIPELINE) {
+            const struct mali_gfx_pack_input in = {
+               .dyn = dyn,
+               .rp = &p->rp,
+               .vs = p->vs,
+               .fs = p->fs,
+               .view_mask = p->state.rp.view_mask,
+#if MALI_WITH_POLY && PAN_ARCH >= 10
+               .has_gs = p->gs != NULL,
+               .gs_prim = p->gs ? p->gs->info.mode : 0,
+               .has_tess = p->tess != NULL,
+               .tess_prim = !p->tess              ? 0
+                            : p->tess->points     ? MESA_PRIM_POINTS
+                            : p->tess->mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES
+                                                                      : MESA_PRIM_TRIANGLES,
+               .tess_ccw = p->tess && p->tess->ccw,
+#endif
+            };
+            d->dyn_baked.uses_dynamic_state = true;
+            MALI_PER_ARCH(gfx_pack_state)(&in, &d->dyn_baked);
+         }
+         dbk = &d->dyn_baked;
+      }
    }
 
    if (!MALI_PER_ARCH(cmd_render_tiler)(cmd))
       return false;
 
-   const struct mali_gfx_baked *dbk = NULL;
-   if (unlikely(bd->dynamic)) {
-      if (d->dirty & MALI_GFX_DIRTY_PIPELINE) {
-         const struct mali_gfx_pack_input in = {
-            .dyn = dyn,
-            .rp = &p->rp,
-            .vs = p->vs,
-            .fs = p->fs,
-            .view_mask = p->state.rp.view_mask,
-#if MALI_WITH_POLY && PAN_ARCH >= 10
-            .has_gs = p->gs != NULL,
-            .gs_prim = p->gs ? p->gs->info.mode : 0,
-            .has_tess = p->tess != NULL,
-            .tess_prim = !p->tess              ? 0
-                         : p->tess->points     ? MESA_PRIM_POINTS
-                         : p->tess->mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES
-                                                                   : MESA_PRIM_TRIANGLES,
-            .tess_ccw = p->tess && p->tess->ccw,
-#endif
-         };
-         d->dyn_baked.uses_dynamic_state = true;
-         MALI_PER_ARCH(gfx_pack_state)(&in, &d->dyn_baked);
-      }
-      dbk = &d->dyn_baked;
-   }
    *dbk_out = dbk;
 
    if (d->first_vertex != di->vertex_offset && bd->vs_first_vertex)

@@ -68,6 +68,10 @@ struct mali_device_memory {
    /* Buffers and images bound to it so far (mali_image::fresh); updated
     * atomically, binds can come from any thread. */
    uint32_t binds;
+   /* Android: the hardware buffer the memory was imported from or exported
+    * as, with a reference of ours (vkGetMemoryAndroidHardwareBufferANDROID
+    * hands it out; released with the memory). NULL otherwise. */
+   struct AHardwareBuffer *ahb;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(mali_device_memory, vk.base, VkDeviceMemory,

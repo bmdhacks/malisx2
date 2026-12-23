@@ -18,11 +18,12 @@
  * fills in their dependencies.
  *
  * Linking follows Mesa (pan_jc.h pan_jc_add_job): every job of a chain
- * takes the next index (unique and increasing), a tiler-side job depends
- * on the previous tiler-side job through Dependency 2, and the previous
- * job's Next is written once the next job exists. All of it is stores to
- * write-combined command memory; nothing is read back. The queue's
- * "dsb st" before JOB_SUBMIT makes them visible.
+ * takes the next index (unique and increasing), and the previous job's
+ * Next is written once the next job exists. Dependency 2 between
+ * tiler-side jobs follows the blob instead: only where the job type
+ * changes (mali_jm_chain_dep2), not between the draws of a pass. All of
+ * it is stores to write-combined command memory; nothing is read back.
+ * The queue's "dsb st" before JOB_SUBMIT makes them visible.
  *
  * Barriers are applied lazily, per job slot: a barrier records what the
  * next vtc job and the next fragment job have to wait for, and the
@@ -73,6 +74,7 @@
 #include <string.h>
 
 #include "util/log.h"
+#include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_command_pool.h"
 #include "vk_log.h"
@@ -160,17 +162,6 @@ slab_release(struct mali_device *dev, struct mali_cmd_slab *s)
       if (!s)
          return;
    }
-   if (s->tls) {
-      simple_mtx_lock(&dev->slab_lock);
-      if (dev->free_tls_slab_count < MALI_FREE_TLS_SLABS_MAX) {
-         list_add(&s->link, &dev->free_tls_slabs);
-         dev->free_tls_slab_count++;
-         s = NULL;
-      }
-      simple_mtx_unlock(&dev->slab_lock);
-      if (!s)
-         return;
-   }
    if (s->recycle) {
       simple_mtx_lock(&dev->slab_lock);
 #if PAN_ARCH < 9
@@ -197,8 +188,8 @@ slab_release(struct mali_device *dev, struct mali_cmd_slab *s)
    free(s);
 }
 
-/* Command memory, and the TLS/WLS buffers the builders put on the same
- * list (recycle false). */
+/* Command memory, and the WLS buffers the builders put on the same list
+ * (recycle false). */
 static void
 release_memory(struct mali_cmd_buffer *cmd)
 {
@@ -215,6 +206,8 @@ release_memory(struct mali_cmd_buffer *cmd)
    cmd->big_gpu = 0;
    cmd->big_offset = 0;
 #endif
+   if (!list_is_empty(&cmd->tls_bufs))
+      MALI_PER_ARCH(cmd_tls_release)(cmd);
    cmd->tls.size = 0;
    cmd->tls.gpu = 0;
    cmd->wls = (struct mali_wls_state){0};
@@ -418,16 +411,20 @@ static inline void
 link_job_side(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, struct mali_ptr job,
               enum mali_job_type type, bool barrier, uint16_t dep1, bool tiler_side)
 {
-   const uint16_t index = ++c->index;
+   /* Below UINT16_MAX (the callers checked chain_has_room). */
+   const uint32_t index = c->index + 1u;
+   c->index = (uint16_t)index;
 
    pan_cast_and_pack(job.cpu, JOB_HEADER, h) {
       h.type = type;
       h.barrier = barrier;
       h.index = index;
       h.dependency_1 = dep1;
-      h.dependency_2 = tiler_side ? c->tiler_dep : 0;
+      h.dependency_2 = tiler_side ? mali_jm_chain_dep2(c) : 0;
    }
-   mali_jm_chain_link(c, job, index, tiler_side);
+   mali_jm_chain_link(c, job);
+   if (tiler_side)
+      mali_jm_chain_tiler(c, index, cmd->jm.overlap_n);
    mali_jm_cmd_note_reset(cmd, job.cpu, NULL, 16);
 }
 
@@ -464,7 +461,8 @@ mali_v7_link_tilers(struct mali_cmd_buffer *cmd, unsigned keep)
       if (!chain_has_room(cmd, c))
          break;
       /* An indirect draw's Tiler job: Not Started until its patch job
-       * writes the type, a tiler-side job all the same. */
+       * writes the type, a tiler-side job all the same, in the run of
+       * Tiler jobs (mali_jm_chain_dep2). */
       const bool ns = jm->pend_tiler_ns & BITFIELD_BIT(i);
       link_job_side(cmd, c, jm->pend_tiler[i],
                     ns ? MALI_JOB_TYPE_NOT_STARTED : MALI_JOB_TYPE_TILER, false,
@@ -1335,6 +1333,12 @@ MALI_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
     * buffer pending twice at once (SIMULTANEOUS_USE) runs its submissions
     * one after the other: one chain cannot run twice at the same time. */
    cmd->jm.resubmit = !(info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+   /* The draw-job overlap level, once per command buffer (mali_jm.h). */
+   cmd->jm.overlap_n = 1;
+   if (cmd->dev->jm && cmd->dev->jm->queue)
+      cmd->jm.overlap_n =
+         mali_jm_overlap_n[MIN2(p_atomic_read(&cmd->dev->jm->queue->overlap.level),
+                                MALI_JM_OVERLAP_LEVELS - 1)];
 #if PAN_ARCH < 9
    cmd->jm.xvtc_buf = false;
    cmd->jm.xfer_fresh = false;
@@ -1471,6 +1475,7 @@ cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    util_dynarray_init(&cmd->jm.buf_writes, NULL);
 #endif
    list_inithead(&cmd->slabs);
+   list_inithead(&cmd->tls_bufs);
    mali_jm_draw_tmpl_init(&cmd->jm.draw);
    cmd->vk.dynamic_graphics_state.vi = &cmd->dyn_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->dyn_sl;

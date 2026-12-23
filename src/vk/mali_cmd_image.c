@@ -12,7 +12,8 @@
  *    subqueue like the buffer copies (the blob copies with compute too).
  *    Their surface offsets are 32-bit unless the copy reaches 4 GiB from a
  *    surface's base (surface_fits32), which an 8 GiB allocation allows.
- *    Compressed images copy whole blocks.
+ *    Compressed images copy whole blocks. Aligned tiled 32-bit colour
+ *    readbacks use a texture fetch to do the tile addressing.
  *  - vkCmdClearColorImage, vkCmdClearDepthStencilImage: a render pass per
  *    mip level that clears through the tile buffer and draws nothing, so
  *    only a fragment job runs (no tiler work, no heap-counter steps).
@@ -311,10 +312,10 @@ rects_overlap(int ax0, int ay0, int ax1, int ay1, int bx0, int by0, int bx1, int
    return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
 }
 
-static void copy_from_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img,
-                           unsigned plane, unsigned level, unsigned layer, int sx, int sy,
-                           const struct copy_surface *dst, int dx, int dy, uint32_t w,
-                           uint32_t h, uint32_t layers);
+static void copy_from_texture(struct mali_cmd_buffer *cmd, const struct mali_image *img,
+                              unsigned plane, unsigned level, unsigned layer, int sx, int sy,
+                              const struct copy_surface *dst, int dx, int dy, uint32_t w,
+                              uint32_t h, uint32_t layers);
 
 /*
  * Blocks [dx, dx + w) x [dy, dy + h) of layers [layer, layer + layers) of an
@@ -348,8 +349,8 @@ copy_to_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsigned
          .raw = {.base = tmp.gpu, .layer_stride = row * h, .row_stride = row,
                  .tile_shift = 0, .block_w = 1, .block_h = 1, .block_bytes = elem},
       };
-      copy_from_afbc(cmd, src->img, src->plane, src->level, src->layer, src->x, src->y,
-                     &bounce.raw, 0, 0, w, h, layers);
+      copy_from_texture(cmd, src->img, src->plane, src->level, src->layer, src->x, src->y,
+                        &bounce.raw, 0, 0, w, h, layers);
 #if PAN_ARCH < 10
       mali_jm_cmd_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                           VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
@@ -581,6 +582,10 @@ copy_to_buffer_rt(struct mali_cmd_buffer *cmd, const struct mali_image *img, uns
        dst->row_stride < (uint64_t)w * elem)
       return false;
    const bool afbc = mali_image_is_afbc(img);
+   /* Fetch a tiled 32-bit color texel as R32_UINT. The texture unit does
+    * the u-interleaved addressing and preserves all 32 bits. */
+   const bool sample_src = afbc || (src->tile_shift == 4 && elem == 4 &&
+                                   !util_format_is_depth_or_stencil(img->planes[plane].format));
 
    /* The target: lives as long as the command buffer, like the
     * descriptors built from it. */
@@ -604,9 +609,9 @@ copy_to_buffer_rt(struct mali_cmd_buffer *cmd, const struct mali_image *img, uns
    target->base = dst->base;
 
    struct mali_meta_fs_key key = {
-      .copy_src_tex = afbc,
+      .copy_src_tex = sample_src,
       .copy_elem_log2 = util_logbase2(elem),
-      .copy_wide = !afbc && !surface_fits32(src, sx, sy, w, h, 1),
+      .copy_wide = !sample_src && !surface_fits32(src, sx, sy, w, h, 1),
    };
    key.rt_op[0] = MALI_META_FS_COPY_OUT;
    key.rt_type[0] = MALI_META_FS_UINT;
@@ -624,7 +629,7 @@ copy_to_buffer_rt(struct mali_cmd_buffer *cmd, const struct mali_image *img, uns
 
    uint32_t tex[1][8];
    unsigned ntex = 0;
-   if (afbc) {
+   if (sample_src) {
       if (!MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, img, plane, copy_read_format(img, plane),
                                                  level, layer, 1, tex[ntex++])) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -714,13 +719,13 @@ copy_to_image_frag(struct mali_cmd_buffer *cmd, const struct mali_image *img, un
 }
 #endif
 
-/* Blocks of an AFBC plane into a raw surface: the compute copy reading
+/* Blocks of a texture into a raw surface: the compute copy reading
  * through the texture unit: four blocks per invocation into a linear
  * surface (a buffer or a linear image), one into a u-interleaved one. */
 static void
-copy_from_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsigned plane,
-               unsigned level, unsigned layer, int sx, int sy, const struct copy_surface *dst,
-               int dx, int dy, uint32_t w, uint32_t h, uint32_t layers)
+copy_from_texture(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsigned plane,
+                  unsigned level, unsigned layer, int sx, int sy, const struct copy_surface *dst,
+                  int dx, int dy, uint32_t w, uint32_t h, uint32_t layers)
 {
    if (!w || !h || !layers)
       return;
@@ -858,6 +863,22 @@ MALI_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer, const VkCopyImageInf
          const uint32_t h = DIV_ROUND_UP(r->extent.height, s.block_h);
          const unsigned splane = aspect_plane(src, aspect);
          const unsigned dplane = aspect_plane(dst, daspect);
+         if (unlikely(src->vk.samples > 1)) {
+            /* Multisampled images (never AFBC; both have the same samples):
+             * every sample is a surface of the level, the layout's surface
+             * stride apart, copied as the compute copy copies a layer. */
+            const uint64_t sstride =
+               src->planes[splane].layout.slices[r->srcSubresource.mipLevel].surface_stride;
+            const uint64_t dstride =
+               dst->planes[dplane].layout.slices[r->dstSubresource.mipLevel].surface_stride;
+            for (unsigned smp = 0; smp < src->vk.samples; smp++) {
+               struct copy_surface ss = s, ds = d;
+               ss.base += smp * sstride;
+               ds.base += smp * dstride;
+               dispatch_copy(cmd, &ss, sx, sy, &ds, dx, dy, w, h, layers);
+            }
+            continue;
+         }
 #if PAN_ARCH < 9
          /* An image copy between identical formats is an unscaled blit:
           * on the fragment side when the compute copy would wait for
@@ -897,9 +918,9 @@ MALI_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer, const VkCopyImageInf
             copy_to_afbc(cmd, dst, dplane, r->dstSubresource.mipLevel,
                          r->dstSubresource.baseArrayLayer, dx, dy, w, h, layers, &cs);
          } else if (mali_image_is_afbc(src)) {
-            copy_from_afbc(cmd, src, splane, r->srcSubresource.mipLevel,
-                           r->srcSubresource.baseArrayLayer, sx, sy, &d, dx, dy, w, h,
-                           layers);
+            copy_from_texture(cmd, src, splane, r->srcSubresource.mipLevel,
+                              r->srcSubresource.baseArrayLayer, sx, sy, &d, dx, dy, w, h,
+                              layers);
          } else {
             dispatch_copy(cmd, &s, sx, sy, &d, dx, dy, w, h, layers);
          }
@@ -998,10 +1019,19 @@ MALI_PER_ARCH(CmdCopyImageToBuffer2)(VkCommandBuffer commandBuffer, const VkCopy
                               sx, sy, &s, &d, w, h, layers))
          continue;
 #endif
-      if (mali_image_is_afbc(img))
-         copy_from_afbc(cmd, img, aspect_plane(img, r->imageSubresource.aspectMask),
-                        r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer,
-                        sx, sy, &d, 0, 0, w, h, layers);
+      bool sample_src = mali_image_is_afbc(img);
+#if PAN_ARCH >= 9
+      /* The compute shader fetches four R32_UINT texels per invocation.
+       * Keep the raw copy for other layouts, aspects and element sizes. */
+      sample_src |= img->vk.image_type == VK_IMAGE_TYPE_2D && layers == 1 &&
+                    r->imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+                    s.tile_shift == 4 && s.block_bytes == 4 &&
+                    !(d.base & 63) && !(d.row_stride & 63);
+#endif
+      if (sample_src)
+         copy_from_texture(cmd, img, aspect_plane(img, r->imageSubresource.aspectMask),
+                           r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer,
+                           sx, sy, &d, 0, 0, w, h, layers);
       else
          dispatch_copy(cmd, &s, sx, sy, &d, 0, 0, w, h, layers);
    }
@@ -1485,5 +1515,129 @@ MALI_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer, const VkBlitImageInf
       };
       transfer_pass(cmd, &d);
 #endif
+   }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Resolves                                                                */
+
+/*
+ * One resolve pass: a render pass on dst whose frame shader (the blit
+ * pass's, MALI_META_FS_RESOLVE) writes the resolved samples of src inside
+ * `area` and keeps dst's own pixels outside it, on every tile. Colour,
+ * depth and stencil each get a pass of their own: they are separate planes
+ * here, so a pass never has to keep the other aspect.
+ */
+void
+MALI_PER_ARCH(cmd_resolve_pass)(struct mali_cmd_buffer *cmd, VkImageAspectFlagBits aspect,
+                                const struct mali_fb_resolve *src,
+                                const struct mali_fb_resolve *dst, const VkRect2D *area,
+                                int32_t dx, int32_t dy, uint32_t layers)
+{
+   const uint32_t w = u_minify(dst->image->vk.extent.width, dst->level);
+   const uint32_t h = u_minify(dst->image->vk.extent.height, dst->level);
+   const int32_t x0 = MAX2(area->offset.x, 0), y0 = MAX2(area->offset.y, 0);
+   const int32_t x1 = MIN2(area->offset.x + (int32_t)area->extent.width, (int32_t)w);
+   const int32_t y1 = MIN2(area->offset.y + (int32_t)area->extent.height, (int32_t)h);
+   if (x1 <= x0 || y1 <= y0 || !layers)
+      return;
+
+   struct mali_meta_fs_key key = {
+      .layered = layers > 1,
+      .ms_log2 = util_logbase2(src->image->vk.samples),
+   };
+   struct mali_render_desc d = {
+      .width = w,
+      .height = h,
+      .area = {{x0, y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}},
+      .layer_count = layers,
+   };
+   const struct mali_fb_target t = {
+      .image = dst->image,
+      .plane = dst->plane,
+      .level = dst->level,
+      .layer = dst->layer,
+      .format = dst->format,
+      .load = MALI_ATT_LOAD_DONT_CARE,
+      .store = true,
+      .always_write = true,
+   };
+   switch (aspect) {
+   case VK_IMAGE_ASPECT_DEPTH_BIT:
+      key.z_op = MALI_META_FS_RESOLVE;
+      key.z_mode = dst->mode;
+      d.z = t;
+      break;
+   case VK_IMAGE_ASPECT_STENCIL_BIT:
+      key.s_op = MALI_META_FS_RESOLVE;
+      key.s_mode = dst->mode;
+      d.s = t;
+      break;
+   default:
+      key.rt_op[0] = MALI_META_FS_RESOLVE;
+      key.rt_type[0] = fs_type(dst->format);
+      d.rt_count = 1;
+      d.rt[0] = t;
+      break;
+   }
+
+   const struct mali_meta_fs_push push = {
+      .area = {x0, y0, x1 - 1, y1 - 1},
+      .copy_delta = {dx, dy},
+   };
+   uint32_t tex[2][8];
+   if (!MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, src->image, src->plane, src->format,
+                                              src->level, src->layer, layers, tex[0]) ||
+       !MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, dst->image, dst->plane, dst->format,
+                                              dst->level, dst->layer, layers, tex[1])) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   const struct mali_render_blit blit = {
+      .key = &key,
+      .push = &push,
+      .textures = (const uint32_t(*)[8])tex,
+      .texture_count = 2,
+   };
+   d.blit = &blit;
+   transfer_pass(cmd, &d);
+}
+
+/* vkCmdResolveImage2: colour, each region one resolve pass. */
+VKAPI_ATTR void VKAPI_CALL
+MALI_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *info)
+{
+   VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(mali_image, src, info->srcImage);
+   VK_FROM_HANDLE(mali_image, dst, info->dstImage);
+#if PAN_ARCH < 9
+   dst->fresh = false;
+#endif
+
+   if (cmd->gfx.render.active)
+      return;
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkImageResolve2 *r = &info->pRegions[i];
+      const struct mali_fb_resolve s = {
+         .image = src,
+         .level = r->srcSubresource.mipLevel,
+         .layer = r->srcSubresource.baseArrayLayer,
+         .format = src->planes[0].format,
+      };
+      const struct mali_fb_resolve d = {
+         .image = dst,
+         .level = r->dstSubresource.mipLevel,
+         .layer = r->dstSubresource.baseArrayLayer,
+         .format = dst->planes[0].format,
+      };
+      const VkRect2D area = {{r->dstOffset.x, r->dstOffset.y},
+                             {r->extent.width, r->extent.height}};
+      MALI_PER_ARCH(cmd_resolve_pass)(cmd, VK_IMAGE_ASPECT_COLOR_BIT, &s, &d, &area,
+                                      r->srcOffset.x - r->dstOffset.x,
+                                      r->srcOffset.y - r->dstOffset.y,
+                                      vk_image_subresource_layer_count(&dst->vk,
+                                                                       &r->dstSubresource));
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
    }
 }

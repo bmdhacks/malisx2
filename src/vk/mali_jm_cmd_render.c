@@ -57,7 +57,8 @@
  *    rendering tests on a G57. To be confirmed on the device. A draw of a
  *    layered pass goes to layer 0's context only: no job-manager shader
  *    writes a layer, so all its primitives are in layer 0
- *    (mali_jm_cmd_draw.c, mali_jm_cmd_draw_v7.c);
+ *    (mali_jm_cmd_draw.c, mali_jm_cmd_draw_v7.c). A multiview draw is
+ *    drawn once per view, each time on its view's layer's context;
  *  - all layers' fragment jobs in one fragment chain (the blob has a chain
  *    per layer): they need no order between them;
  *  - transaction elimination (CRC) is off on the job manager until the
@@ -102,7 +103,7 @@ MALI_PER_ARCH(cmd_render_begin)(struct mali_cmd_buffer *cmd, const struct mali_r
    if (cmd->jm.open) {
       const struct mali_jm_batch *b = &cmd->jm.cur;
       if (b->passes >= MALI_JM_BATCH_MAX_PASSES || b->vtc.jobs >= MALI_JM_BATCH_MAX_JOBS ||
-          b->est_heap_bytes >= MALI_JM_HEAP_SLOT_SIZE / 2)
+          b->est_heap_bytes >= MALI_JM_HEAP_CLOSE_EST)
          mali_jm_cmd_batch_close(cmd);
    }
 
@@ -156,7 +157,7 @@ pack_tiler_context(struct mali_cmd_buffer *cmd, const struct mali_render_state *
    pan_pack(&tc, TILER_CONTEXT, cfg) {
       cfg.polygon_list = 0;
       cfg.hierarchy_mask = mask;
-      cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+      cfg.sample_pattern = MALI_SAMPLE_PATTERN(r->samples);
 #if PAN_ARCH >= 9
       cfg.first_provoking_vertex = r->first_provoking_vertex;
 #endif
@@ -193,6 +194,9 @@ MALI_PER_ARCH(cmd_render_tiler)(struct mali_cmd_buffer *cmd)
    struct mali_jm_batch *b = &cmd->jm.cur;
    if (b->heap_slot < 0 && !mali_jm_heap_take(cmd, b))
       return false;
+
+   if (unlikely(r->samples_from_draw))
+      MALI_PER_ARCH(fb_draw_samples)(cmd);
 
    const uint32_t layers = MAX2(r->desc.layer_count, 1);
    struct mali_ptr p = mali_cmd_alloc(cmd, (uint64_t)layers * pan_size(TILER_CONTEXT), 64);
@@ -331,8 +335,9 @@ mali_v7_cmd_meta_quads(struct mali_cmd_buffer *cmd, const void *draw, const VkRe
  * Fullscreen jobs (type 12, 128 bytes) running the Draw descriptor dcd over
  * rect in layers [base_layer, base_layer + layer_count), one per layer, on
  * the layer's tiler context. They are tiler-side jobs in the batch's vtc
- * chain (Dependency 2 = the previous tiler-side job). barrier: the header's
- * Barrier bit, which the blob sets on its in-pass clears.
+ * chain (Dependency 2 = the previous tiler-side job, and the next draw's
+ * job depends on the last of them: mali_jm_chain_break). barrier: the
+ * header's Barrier bit, which the blob sets on its in-pass clears.
  */
 static void
 fullscreen_jobs(struct mali_cmd_buffer *cmd, uint64_t dcd, const VkRect2D *rect,
@@ -374,8 +379,12 @@ fullscreen_jobs(struct mali_cmd_buffer *cmd, uint64_t dcd, const VkRect2D *rect,
          cfg.address = mali_jm_pass_tiler(r, l);
       }
       struct mali_jm_chain *c = mali_jm_cmd_pass_vtc(cmd);
+      /* Not of the run's type: after the previous tiler-side job, and the
+       * next draw after this one. */
+      mali_jm_chain_break(c);
       struct mali_ptr job = mali_jm_cmd_add_job(cmd, c, MALI_JOB_TYPE_FULLSCREEN,
                                                 pan_size(FULLSCREEN_JOB), barrier, 0);
+      mali_jm_chain_break(c);
       if (!job.cpu)
          return;
       memcpy((uint8_t *)job.cpu + 32, tmpl + 32, sizeof(tmpl) - 32);
@@ -482,8 +491,9 @@ MALI_PER_ARCH(cmd_fb_barrier)(struct mali_cmd_buffer *cmd)
 /* ---------------------------------------------------------------------- */
 /* End                                                                     */
 
-/* One Fragment job per layer: bounding box in 16-pixel tiles (Mesa
- * pan_emit_fragment_job_payload), the layer's FBD pointer, tagged. */
+/* One Fragment job per layer (with multiview, per view): bounding box in
+ * 16-pixel tiles (Mesa pan_emit_fragment_job_payload), the layer's FBD
+ * pointer, tagged. */
 static void
 fragment_jobs(struct mali_cmd_buffer *cmd, struct mali_render_state *r, uint64_t fbds,
               uint32_t fbd_size)
@@ -504,7 +514,11 @@ fragment_jobs(struct mali_cmd_buffer *cmd, struct mali_render_state *r, uint64_t
    uint8_t tmpl[128] __attribute__((aligned(16)));
    memset(tmpl, 0, sizeof(tmpl));
    const uint32_t layers = MAX2(r->desc.layer_count, 1);
+   const uint32_t views = r->desc.view_mask;
    for (uint32_t l = 0; l < layers; l++) {
+      /* Multiview: only the views' layers (mali_fb.c). */
+      if (unlikely(views) && !(views & BITFIELD_BIT(l)))
+         continue;
       pan_section_pack(tmpl, FRAGMENT_JOB, PAYLOAD, cfg) {
          cfg.bound_min_x = r->minx >> MALI_TILE_SHIFT;
          cfg.bound_min_y = r->miny >> MALI_TILE_SHIFT;

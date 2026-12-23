@@ -15,7 +15,13 @@
  *
  * Descriptor shapes follow panvk (lib/pan_fb.c, pan_desc.c,
  * csf/panvk_vX_cmd_draw.c get_fb_descs); see mali_cmd_render.c for where
- * the blob's choices were taken instead. MSAA and multiview are not used.
+ * the blob's choices were taken instead. Multisampling (4 samples): the
+ * tile buffer holds every sample, a multisampled target is written back
+ * Layered (each sample a surface, the image layout's surface stride apart)
+ * and loaded per sample by the frame shaders. Multiview renders view i into
+ * layer i: the pass has a descriptor per layer up to the last view, and
+ * the back halves run the fragment job of a layer only when its view is in
+ * the mask (mali_cmd_render.c, mali_jm_cmd_render.c).
  */
 
 #include "mali_cmd_state.h"
@@ -94,8 +100,9 @@ raw_writeback_format(unsigned bits)
 
 /* Writeback format, tile-buffer format and swizzle of a render target
  * (pan_desc.c get_rt_formats: the render swizzle is the inverse of the
- * texture one). */
-static void
+ * texture one). Inlined: out of line, its outputs go through memory and
+ * the swizzle inversion is not folded into the packing. */
+static ALWAYS_INLINE void
 rt_formats(enum pipe_format f, uint32_t *writeback, uint32_t *internal, uint32_t *swizzle)
 {
    const struct util_format_description *desc = util_format_description(f);
@@ -243,10 +250,10 @@ tile_dims(uint32_t pixels, uint32_t *w, uint32_t *h)
 #define V9_TILEBUF_COLOR 16384
 #define V9_TILEBUF_Z     8192
 
-/* pan_select_fb_tile_size for single-sampled framebuffers: the largest
- * power-of-two tile whose colour and depth fit half the tile buffer (the
- * other half lets the GPU pipeline tiles). */
-static void
+/* pan_select_fb_tile_size: the largest power-of-two tile whose colour and
+ * depth, every sample of them, fit half the tile buffer (the other half
+ * lets the GPU pipeline tiles). */
+static ALWAYS_INLINE void
 select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
 {
    uint32_t rt_budget, z_budget;
@@ -272,9 +279,10 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
       if (r->desc.rt[i].image)
          rt_bytes += tib_bytes(r->desc.rt[i].format);
    }
-   rt_bytes = MAX2(rt_bytes, 1);
+   const unsigned samples_log2 = util_logbase2(r->samples);
+   rt_bytes = MAX2(rt_bytes, 1) << samples_log2;
 
-   uint32_t tile = MIN2(rt_budget >> util_logbase2_ceil(rt_bytes), z_budget >> 2);
+   uint32_t tile = MIN2(rt_budget >> util_logbase2_ceil(rt_bytes), z_budget >> (2 + samples_log2));
    if (tile < 16)
       tile *= 2;
    /* The effective tile size limit (pan_max_effective_tile_size): 32x32 on
@@ -288,7 +296,7 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
    for (unsigned i = 0; i < r->rt_count; i++) {
       r->rt_offset[i] = off;
       if (r->desc.rt[i].image)
-         off += tib_bytes(r->desc.rt[i].format) * tile;
+         off += (tib_bytes(r->desc.rt[i].format) * tile) << samples_log2;
    }
 }
 
@@ -304,21 +312,32 @@ target_is_afbc(const struct mali_fb_target *t)
    return t->image && mali_image_is_afbc(t->image);
 }
 
-bool
-MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_desc *desc)
+/* The pass's samples: its first attachment's (Vulkan has every attachment
+ * of a pass agree); 0 without attachments. */
+static unsigned
+pass_samples(const struct mali_render_desc *desc)
 {
-   struct mali_render_state *r = &cmd->gfx.render;
+   for (unsigned i = 0; i < desc->rt_count; i++) {
+      if (desc->rt[i].image)
+         return desc->rt[i].image->vk.samples;
+   }
+   if (desc->z.image)
+      return desc->z.image->vk.samples;
+   if (desc->s.image)
+      return desc->s.image->vk.samples;
+   return 0;
+}
 
-   memset(r, 0, sizeof(*r));
-   r->active = true;
-   r->first_provoking_vertex = true;
-   r->desc = *desc;
-   r->rt_count = MAX2(desc->rt_count, 1);
-   r->crc_rt = -1;
-   cmd->passes++;
-
-   select_tile_size(cmd, r);
-
+/*
+ * The pass's bounding box (the render area inside the framebuffer, grown
+ * to AFBC superblocks when an AFBC target is stored) and which targets the
+ * frame shaders preload, from r->desc and the tile size. True when some
+ * target is preloaded.
+ */
+static ALWAYS_INLINE bool
+fb_bounds(struct mali_render_state *r)
+{
+   const struct mali_render_desc *desc = &r->desc;
    /* Bounding box: the render area inside the framebuffer. */
    const VkRect2D *a = &desc->area;
    r->minx = MIN2((uint32_t)MAX2(a->offset.x, 0), desc->width - 1);
@@ -374,10 +393,6 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
       r->maxy = MIN2(ALIGN_POT(r->maxy + 1, AFBC_BLOCK), desc->height) - 1;
    }
 
-#if MALI_PRELOAD_ZS_EARLY
-   mali_cover_init(&r->cover, r->minx, r->miny, r->maxx, r->maxy);
-#endif
-
    bool any_preload = false;
    for (unsigned i = 0; i < n; i++) {
       struct mali_fb_target *t = targets[i];
@@ -388,8 +403,57 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
       any_preload |= t->preload;
    }
 
-   cmd->gfx.draw.dirty = MALI_GFX_DIRTY_ALL;
    return any_preload;
+}
+
+bool
+MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_desc *desc)
+{
+   struct mali_render_state *r = &cmd->gfx.render;
+
+   /* Everything but the description is zeroed; the description, most of
+    * the state, is copied over whole. */
+   r->active = true;
+   r->ubo_stores = false;
+   r->vt_jobs = false;
+   r->desc = *desc;
+   memset(&r->rt_count, 0, sizeof(*r) - offsetof(struct mali_render_state, rt_count));
+   r->first_provoking_vertex = true;
+   r->rt_count = MAX2(desc->rt_count, 1);
+   r->crc_rt = -1;
+   cmd->passes++;
+
+   /* An application pass without attachments takes its draws' samples
+    * (fb_draw_samples); an internal one is single-sampled. */
+   const unsigned samples = pass_samples(desc);
+   r->samples = MAX2(samples, 1);
+   r->samples_from_draw = !samples && !desc->blit;
+
+   select_tile_size(cmd, r);
+
+   const bool any_preload = fb_bounds(r);
+
+#if MALI_PRELOAD_ZS_EARLY
+   mali_cover_init(&r->cover, r->minx, r->miny, r->maxx, r->maxy);
+#endif
+
+   cmd->gfx.draw.dirty = MALI_GFX_DIRTY_ALL;
+   cmd->gfx.draw.slow_mask = MALI_GFX_SLOW_ALWAYS | MALI_GFX_SLOW_PV;
+   return any_preload;
+}
+
+void
+MALI_PER_ARCH(fb_draw_samples)(struct mali_cmd_buffer *cmd)
+{
+   struct mali_render_state *r = &cmd->gfx.render;
+   const struct mali_graphics_pipeline *p = cmd->gfx.draw.pipeline;
+   r->samples_from_draw = false;
+   if (!p)
+      return;
+   const struct vk_dynamic_graphics_state *st =
+      p->bind.dynamic ? &cmd->vk.dynamic_graphics_state : &p->state;
+   r->samples = st->ms.rasterization_samples == 4 ? 4 : 1;
+   select_tile_size(cmd, r);
 }
 
 bool
@@ -402,14 +466,18 @@ MALI_PER_ARCH(fb_pass_has_work)(const struct mali_render_state *r)
    for (unsigned i = 0; i < 2; i++)
       work |= ts[i]->image && ts[i]->store && ts[i]->load == MALI_ATT_LOAD_CLEAR;
 #if PAN_ARCH < 9
-   /* v7 also blits depth and stencil (mali_cmd_image.c), as always-written
-    * targets. */
+   /* v7 also blits depth and stencil (mali_cmd_image.c), and resolves
+    * them, as always-written targets. */
    for (unsigned i = 0; i < 2; i++)
       work |= ts[i]->image && ts[i]->store && ts[i]->always_write;
    /* A frame shader that writes memory and no target (the fragment-side
     * image -> buffer copy, MALI_META_FS_STORE) is the pass's work. */
    work |= r->desc.blit && (r->desc.blit->key->rt_op[0] == MALI_META_FS_STORE ||
                             r->desc.blit->key->rt_op[0] == MALI_META_FS_QUERY);
+#else
+   /* A blit's or resolve's frame shader writes every tile of its target,
+    * a depth or stencil one too. */
+   work |= r->desc.blit != NULL;
 #endif
    for (unsigned i = 0; i < r->desc.rt_count; i++) {
       const struct mali_fb_target *t = &r->desc.rt[i];
@@ -551,20 +619,38 @@ fbd_size(const struct mali_render_state *r, bool has_zs)
           r->rt_count * pan_size(RENDER_TARGET);
 }
 
-/* A single-sampled sample position table (pan_samples.c: positions in
- * 1/256 pixel, centred; 64 entries of 4 bytes). */
+/* The sample position table of a pass (pan_samples.c: x, y in 1/256
+ * pixel for 32 samples, then the origin; 64 entries of 4 bytes): the pixel
+ * centre for one sample, the rotated 4x grid for four, which is Vulkan's
+ * standard 4-sample pattern: (0.375, 0.125), (0.875, 0.375),
+ * (0.125, 0.625), (0.625, 0.875). */
 static uint64_t
-sample_positions(struct mali_cmd_buffer *cmd)
+sample_positions(struct mali_cmd_buffer *cmd, unsigned samples)
 {
+   static const uint16_t grid4[8] = {96, 32, 224, 96, 32, 160, 160, 224};
    struct mali_ptr p = mali_cmd_alloc(cmd, 64 * 4, 64);
    if (!p.cpu)
       return 0;
    uint16_t pos[128];
    memset(pos, 0, sizeof(pos));
-   pos[0] = pos[1] = 128;       /* sample 0 */
+   if (samples == 4) {
+      memcpy(pos, grid4, sizeof(grid4));
+   } else {
+      assert(samples == 1);
+      pos[0] = pos[1] = 128;    /* sample 0 */
+   }
    pos[64] = pos[65] = 128;     /* origin */
    memcpy(p.cpu, pos, sizeof(pos));
    return p.gpu;
+}
+
+/* How the pass's targets are written back (pan_desc.c mali_sampling_mode):
+ * every sample of a multisampled image as a surface of its own, a
+ * single-sampled one as it is. Every target of a pass has its samples. */
+static enum mali_msaa
+pass_msaa(const struct mali_render_state *r)
+{
+   return r->samples > 1 ? MALI_MSAA_LAYERED : MALI_MSAA_SINGLE;
 }
 
 /* Does the depth/stencil frame shader clear inside the render area (so every
@@ -649,14 +735,10 @@ build_frame_shaders(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
    ckey.layered = zkey.layered = layered;
 
    const struct mali_fb_target *zt = &r->desc.z, *st = &r->desc.s;
-#if PAN_ARCH < 9
-   /* A v7 blit's frame shader writes its depth and stencil targets itself,
-    * fetching them outside the blit area, so they get no separate
-    * preload. */
+   /* A blit's or resolve's frame shader writes its depth and stencil
+    * targets itself, fetching them outside the area, so they get no
+    * separate preload. */
    const bool zs_preload = !r->desc.blit;
-#else
-   const bool zs_preload = true;
-#endif
    if (zs_preload && zt->image && zt->preload) {
       zkey.z_op = zt->load == MALI_ATT_LOAD_CLEAR ? MALI_META_FS_CLEAR_IN_AREA
                                                   : MALI_META_FS_LOAD;
@@ -678,6 +760,7 @@ build_frame_shaders(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
 
    if (!color && !zs && !r->desc.blit)
       return true;
+   ckey.ms_log2 = zkey.ms_log2 = util_logbase2(r->samples);
 
 #if PAN_ARCH >= 10
    /* A pass that loads colour and depth/stencil: Arm's driver on the G615 puts
@@ -781,8 +864,8 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
    struct mali_zs_crc_extension_packed desc, part;
 
    pan_pack(&desc, ZS_CRC_EXTENSION, cfg) {
-      cfg.zs.msaa = MALI_MSAA_SINGLE;
-      cfg.s.msaa = MALI_MSAA_SINGLE;
+      cfg.zs.msaa = pass_msaa(r);
+      cfg.s.msaa = pass_msaa(r);
       cfg.zs.clean_tile_write_enable = clean_tile_write(zt);
       cfg.s.clean_tile_write_enable = clean_tile_write(st);
    }
@@ -978,7 +1061,7 @@ pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out
       cfg.writeback_block_format = target_block_format(t);
       rt_formats(t->format, &cfg.writeback_format, &cfg.internal_format, &cfg.swizzle);
       cfg.srgb = util_format_is_srgb(t->format);
-      cfg.writeback_msaa = MALI_MSAA_SINGLE;
+      cfg.writeback_msaa = pass_msaa(r);
       cfg.writeback_buffer.base = base;
       cfg.writeback_buffer.row_stride = row;
       cfg.writeback_buffer.surface_stride = (uint32_t)surf;
@@ -1033,7 +1116,7 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
    const bool always_preload =
       clean || (crc && (PAN_ARCH == 10 || mali_crc_options.always_preload));
 
-   uint64_t samples = sample_positions(cmd);
+   uint64_t samples = sample_positions(cmd, r->samples);
    struct mali_ptr p = mali_cmd_alloc(cmd, (uint64_t)size * layers, 64);
    if (!p.cpu || !samples)
       return 0;
@@ -1066,8 +1149,8 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
          cfg.bound_min_y = r->miny;
          cfg.bound_max_x = r->maxx;
          cfg.bound_max_y = r->maxy;
-         cfg.sample_count = 1;
-         cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+         cfg.sample_count = r->samples;
+         cfg.sample_pattern = MALI_SAMPLE_PATTERN(r->samples);
          cfg.tie_break_rule = MALI_TIE_BREAK_RULE_MINUS_180_IN_0_OUT;
          cfg.effective_tile_size = r->tile_size;
 #if PAN_ARCH >= 9
@@ -1180,8 +1263,7 @@ att_load(VkAttachmentLoadOp op)
 static bool
 att_store(const VkRenderingAttachmentInfo *att)
 {
-   return att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE &&
-          att->storeOp != VK_ATTACHMENT_STORE_OP_NONE;
+   return att->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
 }
 
 static void
@@ -1196,6 +1278,59 @@ set_target(struct mali_fb_target *t, const struct mali_image_view *view, unsigne
    t->format = format;
    t->load = att_load(att->loadOp);
    t->store = att_store(att);
+   /* NONE, the one op past these two (one unsigned compare). */
+   t->store_none = att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+                   att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE;
+}
+
+/*
+ * Where the multisampled attachment att resolves to at the end of the pass
+ * (aspect: the aspect of the resolve image it writes). The pass then
+ * stores the attachment whatever its store op, for the resolve pass to
+ * read. Returns whether there is a resolve.
+ */
+static bool
+set_resolve(struct mali_fb_resolve *res, struct mali_fb_target *t,
+            const VkRenderingAttachmentInfo *att, VkImageAspectFlagBits aspect)
+{
+   if (!t->image || t->image->vk.samples <= 1 || !att->resolveImageView)
+      return false;
+   VK_FROM_HANDLE(mali_image_view, view, att->resolveImageView);
+   const struct mali_image *img = container_of(view->vk.image, struct mali_image, vk);
+   const unsigned plane = mali_image_aspect_plane(img, aspect);
+   res->image = img;
+   res->plane = plane;
+   res->level = view->vk.base_mip_level;
+   res->layer = view->vk.base_array_layer;
+   res->format = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                    ? vk_format_to_pipe_format(view->vk.view_format)
+                    : img->planes[plane].format;
+   res->mode = att->resolveMode;
+   t->store = true;
+   return true;
+}
+
+/* The resolves of a render pass instance (cmd->gfx.resolve), for
+ * CmdEndRendering. */
+static ATTRIBUTE_NOINLINE void
+record_resolves(struct mali_cmd_buffer *cmd, struct mali_render_desc *d,
+                const VkRenderingInfo *info)
+{
+   struct mali_fb_resolves *res = &cmd->gfx.resolve;
+   uint32_t mask = 0;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
+      if (info->pColorAttachments[i].resolveMode &&
+          set_resolve(&res->rt[i], &d->rt[i], &info->pColorAttachments[i],
+                      VK_IMAGE_ASPECT_COLOR_BIT))
+         mask |= BITFIELD_BIT(i);
+   }
+   if (info->pDepthAttachment && info->pDepthAttachment->resolveMode &&
+       set_resolve(&res->z, &d->z, info->pDepthAttachment, VK_IMAGE_ASPECT_DEPTH_BIT))
+      mask |= BITFIELD_BIT(MALI_FB_RESOLVE_Z);
+   if (info->pStencilAttachment && info->pStencilAttachment->resolveMode &&
+       set_resolve(&res->s, &d->s, info->pStencilAttachment, VK_IMAGE_ASPECT_STENCIL_BIT))
+      mask |= BITFIELD_BIT(MALI_FB_RESOLVE_S);
+   res->mask = mask;
 }
 
 /*
@@ -1224,25 +1359,11 @@ split_target(struct mali_fb_target *t, const VkRenderingAttachmentInfo *att,
    }
 }
 
-/*
- * The targets of one part of a split instance, and before a resumed part a
- * barrier: its loads read what the part before it stored, through the
- * texture caches, with nothing the application records in between to order
- * them.
- */
+/* Every attachment written so far is visible to the loads of the pass that
+ * goes on from here (split_pass, mali_fb_provoking). */
 static void
-split_pass(VkCommandBuffer commandBuffer, struct mali_render_desc *d,
-           const VkRenderingInfo *info)
+resume_barrier(VkCommandBuffer commandBuffer)
 {
-   for (uint32_t i = 0; i < info->colorAttachmentCount; i++)
-      split_target(&d->rt[i], &info->pColorAttachments[i], info->flags);
-   if (info->pDepthAttachment)
-      split_target(&d->z, info->pDepthAttachment, info->flags);
-   if (info->pStencilAttachment)
-      split_target(&d->s, info->pStencilAttachment, info->flags);
-
-   if (!(info->flags & VK_RENDERING_RESUMING_BIT))
-      return;
    const VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
                                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1263,6 +1384,161 @@ split_pass(VkCommandBuffer commandBuffer, struct mali_render_desc *d,
    MALI_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &dep);
 }
 
+/*
+ * The targets of one part of a split instance, and before a resumed part a
+ * barrier: its loads read what the part before it stored, through the
+ * texture caches, with nothing the application records in between to order
+ * them.
+ */
+static void
+split_pass(VkCommandBuffer commandBuffer, struct mali_render_desc *d,
+           const VkRenderingInfo *info)
+{
+   for (uint32_t i = 0; i < info->colorAttachmentCount; i++)
+      split_target(&d->rt[i], &info->pColorAttachments[i], info->flags);
+   if (info->pDepthAttachment)
+      split_target(&d->z, info->pDepthAttachment, info->flags);
+   if (info->pStencilAttachment)
+      split_target(&d->s, info->pStencilAttachment, info->flags);
+
+   if (info->flags & VK_RENDERING_RESUMING_BIT)
+      resume_barrier(commandBuffer);
+}
+
+/* The pass's provoking-vertex bit is now `first`. The Tiler Contexts are
+ * fixed up if a draw built them already; the Framebuffer Parameters are
+ * packed when the pass ends. */
+static void
+set_pass_provoking(struct mali_cmd_buffer *cmd, bool first)
+{
+   struct mali_render_state *r = &cmd->gfx.render;
+   if (r->first_provoking_vertex == first)
+      return;
+   r->first_provoking_vertex = first;
+   if (r->tiler)
+      MALI_PER_ARCH(cmd_render_tiler_set_provoking_vertex)(cmd);
+}
+
+#if PAN_ARCH >= 9
+/* The pass's provoking-vertex mode is now need (MALI_PV_*): only a draw
+ * that depends on the other mode still takes the slow path for it. */
+static void
+fix_provoking(struct mali_cmd_buffer *cmd, uint8_t need)
+{
+   cmd->gfx.render.pv_need = need;
+   cmd->gfx.draw.slow_mask = MALI_GFX_SLOW_ALWAYS | (need == MALI_PV_FIRST
+                                                         ? MALI_GFX_SLOW_FLAT_LAST
+                                                         : MALI_GFX_SLOW_FLAT_FIRST);
+}
+
+/*
+ * A draw in the other provoking-vertex mode than the pass fixed: the pass
+ * ends here and goes on in a new one, as if the application had suspended
+ * and resumed it. Every target is stored at the end of the first part,
+ * whatever its store op, since the draws after it test against it and
+ * blend into it; the second part loads every target and keeps the store
+ * ops and the resolves (cmd->gfx.resolve, done at vkCmdEndRendering) of
+ * the instance. A target whose store op is NONE and that nothing else
+ * stores (a resolve does) is the exception. Such an attachment is mostly
+ * one the pass does not write, such as a read-only depth attachment, and
+ * storing it would write the tile buffer's undefined contents over the
+ * image where its load op left it undefined (DONT_CARE or NONE). The
+ * first part leaves it unstored and the second part loads or clears it
+ * again by its own load op; writes the pass does make to it are lost at
+ * the split.
+ *
+ * The cost is one store and one load of every target over the render area
+ * per switch. Gallium's panfrost driver does the same on v9 and later (it
+ * flushes the batch when a draw's flatshade_first differs). The other way,
+ * rotating each primitive's vertices so that the pass's provoking vertex
+ * is the draw's, needs a compute pass over the indices of every such
+ * indexed or indirect draw and a list in place of every strip and fan.
+ */
+static ATTRIBUTE_NOINLINE bool
+split_provoking(struct mali_cmd_buffer *cmd, uint8_t need)
+{
+   struct mali_render_state *r = &cmd->gfx.render;
+   VkCommandBuffer commandBuffer = vk_command_buffer_to_handle(&cmd->vk);
+   struct mali_render_desc next = r->desc;
+
+   struct mali_fb_target *ts[10], *ns[10];
+   unsigned n = 0;
+   for (unsigned i = 0; i < r->desc.rt_count; i++) {
+      ts[n] = &r->desc.rt[i];
+      ns[n++] = &next.rt[i];
+   }
+   ts[n] = &r->desc.z;
+   ns[n++] = &next.z;
+   ts[n] = &r->desc.s;
+   ns[n++] = &next.s;
+   bool afbc_store = false;
+   for (unsigned i = 0; i < n; i++) {
+      if (!ts[i]->image || (ts[i]->store_none && !ts[i]->store))
+         continue;
+      ns[i]->load = MALI_ATT_LOAD_LOAD;
+      if (ts[i]->store)
+         continue;
+      ts[i]->store = true;
+      afbc_store |= target_is_afbc(ts[i]);
+   }
+   /* An AFBC target written back now grows the bounding box to whole
+    * superblocks (fb_begin). A target that then needs a border load it did
+    * not have at the start goes without the barrier fb_begin's callers put
+    * in front of preloads: a store op of DONT_CARE on an AFBC target whose
+    * tiles are smaller than a superblock, with a render area that is not
+    * superblock-aligned, in a pass that preloaded nothing at its start. */
+   if (afbc_store) {
+      const struct mali_cover cover = r->cover;
+      fb_bounds(r);
+      r->cover = cover;
+   }
+   MALI_PER_ARCH(cmd_render_end)(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   resume_barrier(commandBuffer);
+   MALI_PER_ARCH(cmd_render_begin)(cmd, &next);
+
+   r->pv_set = true;
+   r->first_provoking_vertex = need == MALI_PV_FIRST;
+   fix_provoking(cmd, need);
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+#endif
+
+bool
+MALI_PER_ARCH(fb_provoking)(struct mali_cmd_buffer *cmd)
+{
+   struct mali_render_state *r = &cmd->gfx.render;
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   const struct mali_graphics_pipeline *p = d->pipeline;
+
+   /* The pass's first app draw: the mode of its pipeline, whether or not
+    * its draws depend on it. */
+   if (!r->pv_set) {
+      r->pv_set = true;
+      d->slow_mask &= ~MALI_GFX_SLOW_ANY;
+      set_pass_provoking(cmd, p->state.rs.provoking_vertex !=
+                                 VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+   }
+
+#if PAN_ARCH >= 9
+   const uint8_t need = p->bind.pv_need;
+   if (!need || need == r->pv_need)
+      return true;
+   if (!r->pv_need) {
+      /* No draw of the pass depends on the mode yet: this one fixes it. */
+      fix_provoking(cmd, need);
+      set_pass_provoking(cmd, need == MALI_PV_FIRST);
+      return true;
+   }
+   return split_provoking(cmd, need);
+#else
+   /* v7: each draw has its pipeline's own bit (the Primitive word). */
+   return true;
+#endif
+}
+
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderingInfo *info)
 {
@@ -1271,12 +1547,12 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
       .area = info->renderArea,
       .layer_count = info->viewMask ? util_last_bit(info->viewMask) : info->layerCount,
       .rt_count = info->colorAttachmentCount,
+      .view_mask = info->viewMask,
    };
    uint32_t w = UINT32_MAX, h = UINT32_MAX;
    bool bound = false;
-
-   if (info->viewMask)
-      vk_logw(VK_LOG_OBJS(cmd), "malisx2: multiview rendering is not supported");
+   /* Some attachment has a resolve mode (record_resolves). */
+   uint32_t resolve_modes = 0;
 
    assert(info->colorAttachmentCount <= MALI_MAX_RTS);
    for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
@@ -1284,10 +1560,9 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
       VK_FROM_HANDLE(mali_image_view, view, att->imageView);
       if (!view)
          continue;
-      if (view->vk.image->samples > 1)
-         vk_logw(VK_LOG_OBJS(cmd), "malisx2: multisampled attachments are not supported");
       set_target(&d.rt[i], view, 0, vk_format_to_pipe_format(view->vk.view_format), att);
       d.clear_color[i] = att->clearValue.color;
+      resolve_modes |= att->resolveMode;
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);
       bound = true;
@@ -1302,6 +1577,7 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
          unsigned plane = mali_image_aspect_plane(img, VK_IMAGE_ASPECT_DEPTH_BIT);
          set_target(&d.z, view, plane, img->planes[plane].format, za);
          d.clear_depth = za->clearValue.depthStencil.depth;
+         resolve_modes |= za->resolveMode;
       }
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);
@@ -1316,6 +1592,7 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
          unsigned plane = mali_image_aspect_plane(img, VK_IMAGE_ASPECT_STENCIL_BIT);
          set_target(&d.s, view, plane, img->planes[plane].format, sa);
          d.clear_stencil = sa->clearValue.depthStencil.stencil;
+         resolve_modes |= sa->resolveMode;
       }
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);
@@ -1334,14 +1611,91 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
    d.height = MAX2(d.height, 1);
    d.layer_count = MAX2(d.layer_count, 1);
 
+   /* Resolves happen where the instance ends: not after a suspending part.
+    * Without any, cmd->gfx.resolve.mask stays 0 (CmdEndRendering clears
+    * it). */
+   if (unlikely(resolve_modes) && !(info->flags & VK_RENDERING_SUSPENDING_BIT))
+      record_resolves(cmd, &d, info);
+
    if (info->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
       split_pass(commandBuffer, &d, info);
    MALI_PER_ARCH(cmd_render_begin)(cmd, &d);
+}
+
+/* The end of a pass with resolves: the pass, a barrier so that the
+ * resolves' reads see what it stored, then one resolve pass per resolved
+ * attachment (mali_cmd_image.c), or with multiview one per attachment and
+ * view, on the view's layer. */
+static ATTRIBUTE_NOINLINE void
+end_with_resolves(VkCommandBuffer commandBuffer, struct mali_cmd_buffer *cmd)
+{
+   /* The resolve passes reuse the render state: keep the pass's targets. */
+   const struct mali_render_desc d = cmd->gfx.render.desc;
+   const struct mali_render_desc *desc = &d;
+   MALI_PER_ARCH(cmd_render_end)(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   MALI_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &dep);
+
+   const struct mali_fb_resolves *res = &cmd->gfx.resolve;
+   u_foreach_bit(i, res->mask) {
+      const struct mali_fb_target *t = i == MALI_FB_RESOLVE_Z   ? &desc->z
+                                       : i == MALI_FB_RESOLVE_S ? &desc->s
+                                                                : &desc->rt[i];
+      const struct mali_fb_resolve *dst = i == MALI_FB_RESOLVE_Z   ? &res->z
+                                          : i == MALI_FB_RESOLVE_S ? &res->s
+                                                                   : &res->rt[i];
+      const struct mali_fb_resolve src = {
+         .image = t->image,
+         .plane = t->plane,
+         .level = t->level,
+         .layer = t->layer,
+         .format = t->format,
+      };
+      const VkImageAspectFlagBits aspect = i == MALI_FB_RESOLVE_Z   ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                           : i == MALI_FB_RESOLVE_S ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                                                    : VK_IMAGE_ASPECT_COLOR_BIT;
+      if (unlikely(desc->view_mask)) {
+         /* Multiview: each view's layer, one at a time. */
+         u_foreach_bit(view, desc->view_mask) {
+            struct mali_fb_resolve s1 = src, d1 = *dst;
+            s1.layer += view;
+            d1.layer += view;
+            MALI_PER_ARCH(cmd_resolve_pass)(cmd, aspect, &s1, &d1, &desc->area, 0, 0, 1);
+         }
+      } else {
+         MALI_PER_ARCH(cmd_resolve_pass)(cmd, aspect, &src, dst, &desc->area, 0, 0,
+                                         desc->layer_count);
+      }
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
-   MALI_PER_ARCH(cmd_render_end)(cmd);
+   if (likely(!cmd->gfx.resolve.mask)) {
+      MALI_PER_ARCH(cmd_render_end)(cmd);
+      return;
+   }
+   end_with_resolves(commandBuffer, cmd);
+   cmd->gfx.resolve.mask = 0;
 }

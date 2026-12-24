@@ -193,7 +193,7 @@ mali_image_plane_layout_init(const struct mali_image_layout_info *info,
    const uint32_t explicit_stride = info->explicit_row_stride;
    if (explicit_stride &&
        (info->modifier != DRM_FORMAT_MOD_LINEAR || info->levels != 1 || info->layers != 1 ||
-        info->samples != 1 || info->depth != 1 || info->crc ||
+        info->samples != 1 || info->depth != 1 || info->crc_region ||
         explicit_stride % ROW_ALIGN || offset % ROW_ALIGN ||
         explicit_stride < DIV_ROUND_UP(info->width, bw) * block_bytes))
       return false;
@@ -226,12 +226,12 @@ mali_image_plane_layout_init(const struct mali_image_layout_info *info,
       }
       pos = s->offset + s->size;
 
-      if (l == 0 && info->crc) {
+      if (l == 0 && info->crc_region) {
          /* 8 bytes per 16x16 tile, the tile rows and columns rounded up
-          * to whole 32x32 regions. */
-         const unsigned tiles_per_region = MALI_CRC_REGION / 16;
-         const unsigned tx = tiles_per_region * DIV_ROUND_UP(info->width, MALI_CRC_REGION);
-         const unsigned ty = tiles_per_region * DIV_ROUND_UP(info->height, MALI_CRC_REGION);
+          * to whole regions. */
+         const unsigned tiles_per_region = info->crc_region / 16;
+         const unsigned tx = tiles_per_region * DIV_ROUND_UP(info->width, info->crc_region);
+         const unsigned ty = tiles_per_region * DIV_ROUND_UP(info->height, info->crc_region);
          const uint64_t header = ALIGN_POT(pos, 64);
          layout->crc.header_offset = header;
          layout->crc.row_stride = ALIGN_POT(tx * 8, 64);

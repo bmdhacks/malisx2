@@ -122,11 +122,17 @@ struct mali_image_slice {
 };
 
 /* The CRC state of level 0 (Mesa pan_layout.c init_slice_crc_info): a
- * 64-byte header, then one 8-byte CRC per 16x16 tile, in rows padded to
- * 32x32 regions (the hardware prefetches CRCs by region on v11). The
+ * 64-byte header, then one 8-byte CRC per 16x16 tile, rows and columns
+ * padded to whole regions, by which the hardware prefetches CRCs. The
  * header's first word holds the CRC seed (see mali_cmd_render.c). */
 #define MALI_CRC_HEADER_SIZE 64
-#define MALI_CRC_REGION 32
+
+/* The side of a CRC region in pixels (Mesa pan_meta_tile_size). */
+static inline uint32_t
+mali_crc_region(unsigned arch)
+{
+   return arch >= 12 ? 64 : 32;
+}
 
 struct mali_image_crc_layout {
    uint64_t header_offset;   /* from the image's start; 0 = no CRC */
@@ -156,7 +162,8 @@ struct mali_image_layout_info {
    uint32_t samples;
    uint32_t levels;
    uint32_t layers;
-   bool crc;                 /* add a CRC table after level 0 */
+   uint32_t crc_region;      /* non-zero: add a CRC table after level 0, padded
+                                to regions this many pixels wide and high */
    uint32_t explicit_row_stride; /* non-zero: an imported linear layout with
                                     this row stride (one level, one layer,
                                     one sample), the plane at exactly the

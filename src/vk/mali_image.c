@@ -399,7 +399,7 @@ image_layout(struct mali_device *dev, struct mali_image *image,
          .samples = image->vk.samples,
          .levels = image->vk.mip_levels,
          .layers = image->vk.array_layers,
-         .crc = crc && p == 0,
+         .crc_region = crc && p == 0 ? mali_crc_region(arch) : 0,
          .explicit_row_stride = mod_explicit ? mod_explicit->pPlaneLayouts[0].rowPitch : 0,
       };
       image->planes[p].format = formats[p];

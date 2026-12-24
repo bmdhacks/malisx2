@@ -26,11 +26,13 @@ by the GPU's architecture when the device is created:
 | v9 | Mali-G57, G68, G77, G78, G78AE | job manager | 1.3 | G57 (Anbernic RG 476H) |
 | v10 | Mali-G310, G510, G610, G710 | command stream | 1.3 | |
 | v11 | Mali-G615, G715 | command stream | 1.3 | G615 (Anbernic RG 477V) |
-| v12 | Mali-G620, G720 | command stream | 1.3 | G720 (OPPO Reno 14 Pro, Android 16) |
-| v13 | Mali-G625, G725, G925 | command stream | 1.3 | G925 (Samsung Galaxy Tab S11, Android 16) |
+| v12 | Mali-G720 | command stream | 1.3 | G720 (OPPO Reno 14 Pro, Android 16) |
+| v13 | Mali-G725, G925 | command stream | 1.3 | G925 (Samsung Galaxy Tab S11, Android 16) |
 
 Midgard, the arch 6 Bifrost parts (G71, G72) and arch 14 on are not
-served. Per-part values (tile buffer sizes, anisotropic filtering, the
+served. A G620 or G625 is served when it is a G720 or G725 with fewer than
+six cores; the ones with a product ID of their own are refused, because
+Mesa's model table does not describe them. Per-part values (tile buffer sizes, anisotropic filtering, the
 Bifrost compiler's instruction forms) come from Mesa's GPU model table.
 Shaders are compiled with Mesa's kraid compiler (Mesa's Bifrost compiler on
 v7); the driver is built on Mesa's shared Vulkan runtime.

@@ -393,9 +393,10 @@ fullscreen_jobs(struct mali_cmd_buffer *cmd, uint64_t dcd, const VkRect2D *rect,
 }
 
 void
-MALI_PER_ARCH(cmd_run_fullscreen)(struct mali_cmd_buffer *cmd, uint64_t dcd, const VkRect2D *rect,
-                                  uint32_t base_layer, uint32_t layer_count)
+MALI_PER_ARCH(cmd_run_fullscreen)(struct mali_cmd_buffer *cmd, const uint32_t *draw, uint64_t dcd,
+                                  const VkRect2D *rect, uint32_t base_layer, uint32_t layer_count)
 {
+   (void)draw;
    fullscreen_jobs(cmd, dcd, rect, base_layer, layer_count, true);
 }
 #endif /* PAN_ARCH >= 9 */

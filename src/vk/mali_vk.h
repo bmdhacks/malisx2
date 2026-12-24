@@ -37,7 +37,7 @@
 
 /*
  * The Vulkan version each arch reports (mali_physical_device.c
- * api_version_for_arch): 1.3 on v9, v10, v11 and v12, which have every
+ * api_version_for_arch): 1.3 on v9 to v13, which have every
  * feature 1.2 and 1.3 require; 1.1 on v7, which lacks the 1.3 shader
  * features, inline uniform blocks and subgroup size control. The instance
  * reports the highest. ARMSX2 creates a 1.1 instance and uses nothing
@@ -543,7 +543,7 @@ void mali_event_pool_finish(struct mali_device *dev);
  * The job-manager back half (v7 and v9), as code built once (mali_device.c,
  * mali_physical_device.c) reaches it: device and queue setup
  * (mali_jm_queue.c), command buffers (mali_jm_cmd_buffer.c) and the sync
- * type (mali_sync.c built at v7 and v9). The command-stream (v10, v11, v12)
+ * type (mali_sync.c built at v7 and v9). The command-stream (v10 to v13)
  * counterparts are in mali_queue.h and below.
  */
 struct vk_command_buffer_ops;
@@ -566,6 +566,7 @@ extern const struct vk_sync_type mali_v9_sync_type;
 extern const struct vk_sync_type mali_v10_sync_type;
 extern const struct vk_sync_type mali_v11_sync_type;
 extern const struct vk_sync_type mali_v12_sync_type;
+extern const struct vk_sync_type mali_v13_sync_type;
 
 /* Each arch's sync types, binary first and then the timeline semaphore type
  * wrapped around it (mali_sync.c); the physical device picks by arch. */
@@ -574,12 +575,14 @@ const struct vk_sync_type *const *mali_v9_sync_types(void);
 const struct vk_sync_type *const *mali_v10_sync_types(void);
 const struct vk_sync_type *const *mali_v11_sync_types(void);
 const struct vk_sync_type *const *mali_v12_sync_types(void);
+const struct vk_sync_type *const *mali_v13_sync_types(void);
 /* The same without sync-file import/export, for kernels without sync files. */
 const struct vk_sync_type *const *mali_v7_sync_types_no_sync_file(void);
 const struct vk_sync_type *const *mali_v9_sync_types_no_sync_file(void);
 const struct vk_sync_type *const *mali_v10_sync_types_no_sync_file(void);
 const struct vk_sync_type *const *mali_v11_sync_types_no_sync_file(void);
 const struct vk_sync_type *const *mali_v12_sync_types_no_sync_file(void);
+const struct vk_sync_type *const *mali_v13_sync_types_no_sync_file(void);
 
 /* Log a failed sync-file import or export (mali_sync.c, every arch; the
  * per-arch headers declare each build's own). */
@@ -587,10 +590,11 @@ MALI_PER_ARCH_DECL(void, sync_file_log_error,
                    (struct mali_device *dev, const char *op, int fd, const char *why));
 
 /* The command-stream back half's command buffers (mali_cmd_buffer.c, built
- * at v10, v11 and v12). */
+ * at v10 to v13). */
 extern const struct vk_command_buffer_ops mali_v10_cmd_buffer_ops;
 extern const struct vk_command_buffer_ops mali_v11_cmd_buffer_ops;
 extern const struct vk_command_buffer_ops mali_v12_cmd_buffer_ops;
+extern const struct vk_command_buffer_ops mali_v13_cmd_buffer_ops;
 
 /* Report device loss to the runtime and the log (once), then mark it and
  * wake every waiter. Takes dev->lock; call without it. Every back half
@@ -768,6 +772,8 @@ VKAPI_ATTR void VKAPI_CALL mali_v10_CmdDrawRunARMSX2(VkCommandBuffer commandBuff
 VKAPI_ATTR void VKAPI_CALL mali_v11_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
                                                      const struct mali_draw_run *run);
 VKAPI_ATTR void VKAPI_CALL mali_v12_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
+                                                     const struct mali_draw_run *run);
+VKAPI_ATTR void VKAPI_CALL mali_v13_CmdDrawRunARMSX2(VkCommandBuffer commandBuffer,
                                                      const struct mali_draw_run *run);
 
 /*

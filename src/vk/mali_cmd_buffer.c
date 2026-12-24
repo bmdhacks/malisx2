@@ -41,10 +41,10 @@
 /* Layout                                                                  */
 
 /*
- * This back half is built at v10, v11 and v12 into one driver, and the
+ * This back half is built at v10 to v13 into one driver, and the
  * structures below must come out the same in all of them (no field may
  * depend on PAN_ARCH): the v11 build defines the command buffer's layout
- * and the v10 and v12 builds check their own against it, and all check
+ * and the other builds check their own against it, and all check
  * what they share with the code built once against that build's view
  * (mali_device.c). A difference fails the link (mali_layout_check.h).
  */

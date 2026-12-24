@@ -6,8 +6,8 @@
 /*
  * Link-time layout checks between builds of the same structure.
  *
- * The command-stream back half is compiled three times (PAN_ARCH 10, 11
- * and 12), and code built once without a PAN_ARCH hands it the same
+ * The command-stream back half is compiled four times (PAN_ARCH 10 to
+ * 13), and code built once without a PAN_ARCH hands it the same
  * objects. A struct that came out different in two of those builds would
  * be read at the wrong offsets, silently. To catch that when the driver is
  * linked, one build defines a symbol whose name carries the value (a size

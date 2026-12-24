@@ -41,7 +41,7 @@
 #include "mali_queue.h"
 
 #if PAN_ARCH < 10
-#error "mali_cmd_draw.c is written for the command-stream archs (v10, v11, v12)"
+#error "mali_cmd_draw.c is written for the command-stream archs (v10 to v13)"
 #endif
 
 #include "mali_cmd_draw.h"
@@ -758,8 +758,8 @@ MALI_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer, uint32_t indexCount
 /* Full-screen draws                                                       */
 
 void
-MALI_PER_ARCH(cmd_run_fullscreen)(struct mali_cmd_buffer *cmd, uint64_t dcd, const VkRect2D *rect,
-                                  uint32_t base_layer, uint32_t layer_count)
+MALI_PER_ARCH(cmd_run_fullscreen)(struct mali_cmd_buffer *cmd, const uint32_t *draw, uint64_t dcd,
+                                  const VkRect2D *rect, uint32_t base_layer, uint32_t layer_count)
 {
    struct mali_render_state *r = &cmd->gfx.render;
    struct cs_builder *b = mali_cmd_cs(cmd, MALI_SUBQUEUE_VERTEX_TILER);
@@ -784,6 +784,13 @@ MALI_PER_ARCH(cmd_run_fullscreen)(struct mali_cmd_buffer *cmd, uint64_t dcd, con
    cs_move64_to(b, cs_reg64(b, IDVS(SCISSOR_BOX)), sc.opaque[0] | (uint64_t)sc.opaque[1] << 32);
 #if PAN_ARCH >= 11
    cs_move32_to(b, cs_reg32(b, IDVS(TILER_FLAGS2)), 0);
+#endif
+#if PAN_ARCH >= 13
+   /* v13 reads the draw's flags from their registers too, and they have to
+    * equal the descriptor's Flags 0, 1 and 2 (panvk cmd_run_fullscreen). */
+   cs_move32_to(b, cs_reg32(b, IDVS(DCD0)), draw[0]);
+   cs_move32_to(b, cs_reg32(b, IDVS(DCD1)), draw[1]);
+   cs_move32_to(b, cs_reg32(b, IDVS(DCD2)), draw[5]);
 #endif
 
    struct cs_index dcd_reg = mali_cs_scratch_reg64(b, 0);
@@ -811,8 +818,8 @@ MALI_PER_ARCH(cmd_run_fullscreen)(struct mali_cmd_buffer *cmd, uint64_t dcd, con
    r->draws++;
    cmd->gfx.draw.dirty |= MALI_GFX_DIRTY_PIPELINE | MALI_GFX_DIRTY_VIEWPORT |
                           MALI_GFX_DIRTY_PASS;
-   /* The scissor, tiler flags and tiler context registers changed behind
-    * the draws' record of them. */
+   /* The scissor, tiler flags, tiler context and, on v13, draw flag
+    * registers changed behind the draws' record of them. */
    BITSET_ZERO(cmd->gfx.draw.regs_valid);
 }
 
@@ -832,7 +839,8 @@ MALI_PER_ARCH(cmd_fb_barrier)(struct mali_cmd_buffer *cmd)
       cfg.depth_write_enable = false;
       cfg.depth_function = MALI_FUNC_ALWAYS;
    }
-   pan_cast_and_pack(dcd.cpu, DRAW, cfg) {
+   struct mali_draw_packed draw;
+   pan_pack(&draw, DRAW, cfg) {
       cfg.flags_0.allow_forward_pixel_to_kill = false;
       cfg.flags_0.allow_forward_pixel_to_be_killed = false;
       cfg.flags_0.primitive_barrier = true;
@@ -845,6 +853,8 @@ MALI_PER_ARCH(cmd_fb_barrier)(struct mali_cmd_buffer *cmd)
 #endif
       cfg.depth_stencil = zsd.gpu;
    }
+   memcpy(dcd.cpu, &draw, sizeof(draw));
    const VkRect2D all = {{0, 0}, {r->desc.width, r->desc.height}};
-   MALI_PER_ARCH(cmd_run_fullscreen)(cmd, dcd.gpu, &all, 0, MAX2(r->desc.layer_count, 1));
+   MALI_PER_ARCH(cmd_run_fullscreen)(cmd, draw.opaque, dcd.gpu, &all, 0,
+                                     MAX2(r->desc.layer_count, 1));
 }

@@ -445,7 +445,7 @@ struct mali_gfx_draw_state {
    uint32_t dynoff_fau[2][MALI_MAX_SETS];
    uint32_t dynoff_pending;
 
-   /* What the IDVS staging registers hold (0..63 on v10 and v11, 0..65 on v12),
+   /* What the IDVS staging registers hold (0..63 on v10 and v11, 0..65 on v12 and v13),
     * per 32-bit register, where regs_valid says it is known: a draw writes
     * only the registers whose value changes. Only mali_cmd_draw.c writes
     * these registers; anything else that does clears regs_valid. */
@@ -683,8 +683,8 @@ MALI_PER_ARCH_DECL(void, cmd_fb_barrier, (struct mali_cmd_buffer *cmd));
  */
 #if !defined(PAN_ARCH) || PAN_ARCH >= 9
 MALI_PER_ARCH_DECL(void, cmd_run_fullscreen,
-                   (struct mali_cmd_buffer *cmd, uint64_t dcd, const VkRect2D *rect,
-                    uint32_t base_layer, uint32_t layer_count));
+                   (struct mali_cmd_buffer *cmd, const uint32_t *draw, uint64_t dcd,
+                    const VkRect2D *rect, uint32_t base_layer, uint32_t layer_count));
 #endif
 
 /* ---------------------------------------------------------------------- */

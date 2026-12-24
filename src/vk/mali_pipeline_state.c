@@ -698,7 +698,8 @@ pack_zsd(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
       if (in->fs) {
          /* The same bit is Shader Read Only Z/S on v10, which the
           * early-ZS choice above never asks for (panvk sets it only for
-          * a read-only tile-buffer read it can prove); v12 has neither. */
+          * a read-only tile-buffer read it can prove); v12 and v13 have
+          * neither. */
 #if PAN_ARCH == 11
          cfg.separated_dependency_tracking = true;
 #endif
@@ -900,6 +901,8 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
    out->dcd1 = 0;
    out->dcd2 = 0;
 #else
+   /* Whether either variant of Flags 0 updates depth and stencil late. */
+   bool late_zs = false;
    for (unsigned oq = 0; oq < 2; oq++) {
       struct mali_dcd_flags_0_packed dcd0;
 
@@ -936,6 +939,7 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
                cfg.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_EARLY;
                cfg.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
             }
+            late_zs |= cfg.zs_update_operation == MALI_PIXEL_KILL_FORCE_LATE;
 
             /* Per-sample shading for sample shading, and for a blend shader
              * with multisampling (it stores one sample per invocation). */
@@ -992,7 +996,7 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
           * WRC 3 got light vertical streaks a few pixels wide and Katamari
           * Damacy changed at 2x upscale and above, on the G57 and the G615.
           * Those draws are excluded the same way forward pixel kill
-          * excludes them. v12 has no such bit. */
+          * excludes them. v12 and v13 have no such bit. */
 #if PAN_ARCH < 12
          cfg.allow_primitive_reorder =
             has_depth(in->rp) && dyn->ds.depth.test_enable && dyn->ds.depth.write_enable &&
@@ -1036,12 +1040,29 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
          cfg.no_shader_stencil_read = !attachment_read(fs, dyn->ial.stencil_att);
       }
 #endif
+#if PAN_ARCH >= 13
+      if (fs) {
+         /* Hidden surface removal: this draw neither removes fragments nor
+          * has its own removed. That is safe only for a shader known not to
+          * read the tile buffer, wait or sample coverage before its depth is
+          * final, which kraid does not report (pan_shader_info::fs.hsr is
+          * all false). The other two fields describe the draw (panvk
+          * prepare_dcd). */
+         cfg.hsr_can_cull = false;
+         cfg.hsr_can_be_culled = false;
+         cfg.hsr_update_operation = modifies_coverage || late_zs ? MALI_HSR_UPDATE_LATE
+                                                                 : MALI_HSR_UPDATE_EARLY;
+         cfg.z_write_or_stencil =
+            writes_depth(in) || (has_stencil(in->rp) && dyn->ds.stencil.test_enable);
+      }
+#endif
    }
    out->dcd2 = dcd2.opaque[0];
 #else
    /* No Flags 2 on v9: the tile-buffer read and write masks have no home. */
    out->dcd2 = 0;
 #endif
+   (void)late_zs;
 #endif /* PAN_ARCH >= 9 */
 
    /* Tiler flags; the index type is set per draw. */
@@ -1082,8 +1103,10 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
       cfg.primitive_index_override =
          fs_reads_prim_id && (vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID);
 #endif
+#if PAN_ARCH < 13
       cfg.point_size_array_format = writes_psiz ? MALI_POINT_SIZE_ARRAY_FORMAT_FP16
                                                 : MALI_POINT_SIZE_ARRAY_FORMAT_NONE;
+#endif
 #if PAN_ARCH >= 9
       cfg.layer_index_enable = vs->info.outputs_written & VARYING_BIT_LAYER;
 #endif

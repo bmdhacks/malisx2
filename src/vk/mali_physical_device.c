@@ -86,6 +86,9 @@
  * cache ID. */
 #define MALI_V12_DRIVER_INFO \
    "v1.r44p1-malisx2." MALI_VERSION_STRING ".s" MALI_SHADER_CACHE_ID_V12_SHORT
+/* The G925 build (arch 13), the same. */
+#define MALI_V13_DRIVER_INFO \
+   "v1.r44p1-malisx2." MALI_VERSION_STRING ".s" MALI_SHADER_CACHE_ID_V13_SHORT
 
 static inline const char *
 driver_info_for_arch(uint32_t arch)
@@ -94,6 +97,7 @@ driver_info_for_arch(uint32_t arch)
           : arch == 9  ? MALI_V9_DRIVER_INFO
           : arch == 10 ? MALI_V10_DRIVER_INFO
           : arch == 12 ? MALI_V12_DRIVER_INFO
+          : arch == 13 ? MALI_V13_DRIVER_INFO
                        : MALI_DRIVER_INFO;
 }
 
@@ -276,10 +280,11 @@ v11_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
 }
 
 /*
- * Arch 12: the parts Mesa's model table knows (pan_model.c), which keys
- * them by the CORE_FEATURES variant as for arch 11. The G720 with fewer
- * than 6 cores is sold as the G620, with 10 or more and ray tracing as the
- * Immortalis-G720 (the table's G720-Immortalis).
+ * Arch 12 and 13: the parts Mesa's model table knows (pan_model.c), which
+ * keys them by the CORE_FEATURES variant as for arch 11. The G720 and the
+ * G725 with fewer than 6 cores are sold as the G620 and the G625. With 10 or
+ * more cores and ray tracing they are the Immortalis-G720 and -G925, which
+ * the table names as Arm's driver does ("G925-Immortalis").
  */
 static bool
 v12_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
@@ -292,13 +297,15 @@ v12_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
    const char *name = model->name;
    if (!strcmp(name, "Mali-G720") && p->core_count < 6)
       name = "Mali-G620";
+   else if (!strcmp(name, "Mali-G725") && p->core_count < 6)
+      name = "Mali-G625";
    snprintf(buf, size, "%s MC%u", name, p->core_count);
    return true;
 }
 
-/* Every product of the arches built in (7, 9, 10, 11) and the arch 12 parts
- * Mesa's model table knows have a name; any other arch (Midgard, the arch 6
- * G71 and G72, arch 13 on) has no back half here and gets none. */
+/* Every product of arch 7, 9, 10 and 11 and the arch 12 and 13 parts Mesa's
+ * model table knows have a name; any other arch (Midgard, the arch 6 G71 and
+ * G72, arch 14 on) has no back half here and gets none. */
 bool
 mali_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
 {
@@ -316,6 +323,7 @@ mali_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
       v11_device_name(p, buf, size);
       return true;
    case 12:
+   case 13:
       return v12_device_name(p, buf, size);
    default:
       return false;
@@ -655,19 +663,19 @@ static const struct vk_device_extension_table mali_device_extensions = {
 static bool
 storage8_for_arch(uint32_t arch)      /* VK_KHR_8bit_storage */
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 static bool
 storage16_for_arch(uint32_t arch)     /* VK_KHR_16bit_storage */
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 static bool
 int8_for_arch(uint32_t arch)          /* shaderInt8 of VK_KHR_shader_float16_int8 */
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* fp16 arithmetic (shaderFloat16 of VK_KHR_shader_float16_int8). Bifrost
@@ -679,7 +687,7 @@ int8_for_arch(uint32_t arch)          /* shaderInt8 of VK_KHR_shader_float16_int
 static bool
 float16_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* 16-bit shader inputs and outputs (storageInputOutput16): Bifrost and
@@ -692,7 +700,7 @@ float16_for_arch(uint32_t arch)
 static bool
 io16_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* 64-bit integers (shaderInt64): Mesa's Bifrost backend lowers them to
@@ -704,7 +712,7 @@ io16_for_arch(uint32_t arch)
 static bool
 int64_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* 64-bit buffer and shared atomics: exchange and compare-exchange are
@@ -716,7 +724,7 @@ int64_for_arch(uint32_t arch)
 static bool
 atomic_int64_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -731,7 +739,7 @@ atomic_int64_for_arch(uint32_t arch)
 static bool
 draw_indirect_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -747,7 +755,7 @@ draw_indirect_for_arch(uint32_t arch)
 static bool
 bda_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -759,7 +767,7 @@ bda_for_arch(uint32_t arch)
 static bool
 ubo_std_layout_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -795,7 +803,7 @@ float_controls_for_arch(uint32_t arch)
 static bool
 valhall_float_controls_for_arch(uint32_t arch)
 {
-   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -812,7 +820,7 @@ valhall_float_controls_for_arch(uint32_t arch)
 static bool
 scalar_layout_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -831,7 +839,7 @@ scalar_layout_for_arch(uint32_t arch)
 static bool
 csf_ext_for_arch(uint32_t arch)
 {
-   return arch == 10 || arch == 11 || arch == 12;
+   return mali_arch_is_csf(arch);
 }
 
 /* maxDrawIndirectCount. v10, v11, v12: the stream compares the count as a signed
@@ -905,7 +913,7 @@ arm_wsi_layer_loaded(void)
 static bool
 custom_border_color_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_EXT_non_seamless_cube_map (nonSeamlessCubeMap): the Sampler's
@@ -915,7 +923,7 @@ custom_border_color_for_arch(uint32_t arch)
 static bool
 non_seamless_cube_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_EXT_border_color_swizzle (borderColorSwizzle,
@@ -936,7 +944,7 @@ border_color_swizzle_for_arch(uint32_t arch)
 static bool
 image_2d_view_of_3d_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_EXT_4444_formats (formatA4R4G4B4, formatA4B4G4R4): Mesa's runtime
@@ -947,7 +955,7 @@ image_2d_view_of_3d_for_arch(uint32_t arch)
 static bool
 formats_4444_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -965,7 +973,7 @@ formats_4444_for_arch(uint32_t arch)
 static bool
 iub_for_arch(uint32_t arch)
 {
-   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -983,7 +991,7 @@ iub_for_arch(uint32_t arch)
 static bool
 subgroup_size_control_for_arch(uint32_t arch)
 {
-   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -1018,7 +1026,7 @@ subgroup_size_control_for_arch(uint32_t arch)
 static bool
 vk13_shader_features_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -1057,7 +1065,7 @@ vk13_shader_features_for_arch(uint32_t arch)
 static bool
 null_descriptor_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -1068,7 +1076,7 @@ null_descriptor_for_arch(uint32_t arch)
 static bool
 mirror_clamp_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /*
@@ -1087,7 +1095,7 @@ mirror_clamp_for_arch(uint32_t arch)
 static bool
 subgroup_ops_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* Logic ops run in the blend shader (mali_blend.c, nir_color_logicop), on
@@ -1154,7 +1162,7 @@ wide_lines_for_arch(uint32_t arch)
 static bool
 float_controls2_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* Variable pointers. On v7 a pointer into a storage buffer is a plain
@@ -1165,7 +1173,7 @@ float_controls2_for_arch(uint32_t arch)
 static bool
 variable_pointers_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_KHR_shader_expect_assume: OpAssumeTrueKHR and OpExpectKHR are hints
@@ -1174,7 +1182,7 @@ variable_pointers_for_arch(uint32_t arch)
 static bool
 expect_assume_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_KHR_shader_subgroup_uniform_control_flow: the execution mode is a hint
@@ -1183,7 +1191,7 @@ expect_assume_for_arch(uint32_t arch)
 static bool
 uniform_control_flow_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_KHR_maintenance5: the runtime's (flags2, the shader module in the
@@ -1195,7 +1203,7 @@ uniform_control_flow_for_arch(uint32_t arch)
 static bool
 maintenance5_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_KHR_pipeline_executable_properties: each program's statistics
@@ -1204,7 +1212,7 @@ maintenance5_for_arch(uint32_t arch)
 static bool
 executable_properties_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_EXT_pipeline_robustness: each pipeline stage compiles from its own
@@ -1213,7 +1221,7 @@ executable_properties_for_arch(uint32_t arch)
 static bool
 pipeline_robustness_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_EXT_extended_dynamic_state3, panvk's subset: the pipeline words are
@@ -1226,7 +1234,7 @@ pipeline_robustness_for_arch(uint32_t arch)
 static bool
 eds3_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 /* VK_EXT_depth_clip_enable: the bake's
@@ -1236,7 +1244,7 @@ eds3_for_arch(uint32_t arch)
 static bool
 depth_clip_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   return arch == 7 || arch == 9 || mali_arch_is_csf(arch);
 }
 
 static struct vk_device_extension_table
@@ -1313,7 +1321,7 @@ device_extensions_for_arch(uint32_t arch)
  * blend shader reads it from there (load_blend_input_pan); on v7 Mesa's
  * Bifrost backend does both, as for panvk_v7.
  *
- * Reported on v7, v9, v10, v11 and v12. ARMSX2 then hardware-blends some draws into
+ * Reported on v7 and v9 to v13. ARMSX2 then hardware-blends some draws into
  * 16-bit PS2 frames without the PS2's colour truncation, a few levels too
  * bright, as on every other driver that reports it; it saves those draws
  * a framebuffer read. Without it ARMSX2 also takes its render-target-read
@@ -1329,6 +1337,7 @@ dual_src_blend_for_arch(uint32_t arch)
    case 10:
    case 11:
    case 12:
+   case 13:
       return true;
    default:
       return false;
@@ -2465,6 +2474,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    else if (p->arch_major == 12)
       pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V12,
                           sizeof(MALI_SHADER_CACHE_ID_V12), p->gpu_id);
+   else if (p->arch_major == 13)
+      pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V13,
+                          sizeof(MALI_SHADER_CACHE_ID_V13), p->gpu_id);
    else
       pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID,
                           sizeof(MALI_SHADER_CACHE_ID), p->gpu_id);
@@ -2647,8 +2659,8 @@ physical_device_create(struct mali_instance *instance, const char *path,
    }
    mali_kbase_destroy(kb);
 
-   /* The arch has to match the frontend the kernel speaks: CSF with v10,
-    * v11 and v12, the job manager with v7 and v9. */
+   /* The arch has to match the frontend the kernel speaks: CSF with v10
+    * to v13, the job manager with v7 and v9. */
    const bool arch_ok =
       (mali_arch_is_csf(pdev->arch) && frontend == MALI_KBASE_FRONTEND_CSF) ||
       (mali_arch_is_jm(pdev->arch) && frontend == MALI_KBASE_FRONTEND_JM);
@@ -2656,7 +2668,7 @@ physical_device_create(struct mali_instance *instance, const char *path,
    if (!arch_ok || !mali_device_name(&pdev->props, name, sizeof(name))) {
       mesa_logw("malisx2: skipping %s: GPU product 0x%04x (arch %u) is not "
                 "one this driver was built for (arch 7 or 9 on a job-manager "
-                "kernel, arch 10, 11 or 12 on a command-stream kernel)", path,
+                "kernel, arch 10 to 13 on a command-stream kernel)", path,
                 pdev->props.product_id, pdev->props.arch_major);
       vk_free(&instance->vk.alloc, pdev);
       return VK_ERROR_INCOMPATIBLE_DRIVER;
@@ -2734,12 +2746,14 @@ physical_device_create(struct mali_instance *instance, const char *path,
                                       : pdev->arch == 9  ? mali_v9_sync_types()
                                       : pdev->arch == 10 ? mali_v10_sync_types()
                                       : pdev->arch == 12 ? mali_v12_sync_types()
+                                      : pdev->arch == 13 ? mali_v13_sync_types()
                                                          : mali_v11_sync_types();
    } else {
       pdev->vk.supported_sync_types = pdev->arch == 7    ? mali_v7_sync_types_no_sync_file()
                                       : pdev->arch == 9  ? mali_v9_sync_types_no_sync_file()
                                       : pdev->arch == 10 ? mali_v10_sync_types_no_sync_file()
                                       : pdev->arch == 12 ? mali_v12_sync_types_no_sync_file()
+                                      : pdev->arch == 13 ? mali_v13_sync_types_no_sync_file()
                                                          : mali_v11_sync_types_no_sync_file();
       mesa_logi("malisx2 kbase without sync files (STREAM_CREATE failed): fences and "
                 "semaphores have no SYNC_FD handle type");
@@ -2751,6 +2765,7 @@ physical_device_create(struct mali_instance *instance, const char *path,
       : pdev->arch == 9  ? mali_v9_pipeline_cache_import_ops
       : pdev->arch == 10 ? mali_v10_pipeline_cache_import_ops
       : pdev->arch == 12 ? mali_v12_pipeline_cache_import_ops
+      : pdev->arch == 13 ? mali_v13_pipeline_cache_import_ops
                          : mali_v11_pipeline_cache_import_ops;
 
 #ifndef __ANDROID__

@@ -72,7 +72,7 @@ idep_mali_kbase = declare_dependency(
 # Mesa's generator; the stubs themselves come from waist.txt.
 # Device-level commands (vkCmd*, vkQueue*, vkCreate{Sampler,ImageView,
 # BufferView,*Pipelines}, vkUpdateDescriptorSets, ...) get a dispatch table
-# per GPU architecture, --device-prefix mali_v7/mali_v9/mali_v10/mali_v11/mali_v12, so every
+# per GPU architecture, --device-prefix mali_v7/.../mali_v13, so every
 # arch's MALI_PER_ARCH-named functions can sit in the same .so without
 # colliding; mali_CreateDevice picks the table that matches the device
 # (mali_device.c).
@@ -88,7 +88,7 @@ mali_entrypoints = custom_target(
     '--prefix', 'mali', '--prefix', 'mali_waist',
     '--device-prefix', 'mali_v7', '--device-prefix', 'mali_v9',
     '--device-prefix', 'mali_v10', '--device-prefix', 'mali_v11',
-    '--device-prefix', 'mali_v12',
+    '--device-prefix', 'mali_v12', '--device-prefix', 'mali_v13',
     vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
@@ -116,14 +116,14 @@ mali_version_h = vcs_tag(
 # binaries (vk/gen_shader_cache_id.py), not from the commit, so a driver
 # update that leaves the compiler alone keeps applications' pipeline caches.
 # One hash per architecture: a change only the v9 build sees leaves the
-# v10, v11 and v12 ones alone.
+# command-stream ones alone.
 # The script runs on every build and rewrites the header only on a change.
 mali_shader_cache_id_h = custom_target(
   'mali_shader_cache_id.h',
   output : 'mali_shader_cache_id.h',
   command : [prog_python, files('vk/gen_shader_cache_id.py'),
              '--root', meson.project_source_root(),
-             '--arch', '11', '--arch', '10', '--arch', '12', '--arch', '9', '--arch', '7',
+             '--arch', '11', '--arch', '10', '--arch', '12', '--arch', '13', '--arch', '9', '--arch', '7',
              '--out-h', '@OUTPUT@'],
   build_always_stale : true,
 )
@@ -142,7 +142,7 @@ _vk_c_args = [
 # (mali_cmd_copy.c, on each back half's dispatch) and the image copies,
 # clears and blits (mali_cmd_image.c, on each back half's dispatch and
 # render pass). Each copy names its
-# functions mali_v7_*, mali_v9_*, mali_v10_*, mali_v11_* or mali_v12_* (MALI_PER_ARCH,
+# functions mali_v7_* to mali_v13_* after its arch (MALI_PER_ARCH,
 # vk/mali_arch.h).
 _vk_per_arch_files = files(
   'vk/mali_blend.c', 'vk/mali_cmd_copy.c', 'vk/mali_cmd_image.c', 'vk/mali_cmd_meta_gfx.c',
@@ -178,7 +178,7 @@ malisx2_vk = static_library(
   files('vk/mali_bo_pool.c', 'vk/mali_descriptor_set_layout.c',
         'vk/mali_nir_lower_descriptors.c', 'vk/mali_nir_lower_input_attachments.c'),
   # VkEvent: the host side and the object, for every arch; the vkCmd*
-  # commands are mali_cmd_event.c (v10, v11, v12) and mali_jm_event.c (v7, v9).
+  # commands are mali_cmd_event.c (v10 to v13) and mali_jm_event.c (v7, v9).
   files('vk/mali_event.c'),
   # Sync files (the command-stream back half's kcpu queue) and the window
   # systems: the gralloc and swapchain-image side of mali_wsi.c that does
@@ -232,9 +232,9 @@ endif
 # The command-stream (CSF) back half: command buffers, dispatches, events,
 # queries, render passes, draws, the queue, submit and sync, the per-arch
 # side of mali_wsi.c, and the recording side of the measurement layer.
-# Built at PAN_ARCH 10 (Mali-G610, G710), 11 (Mali-G615) and 12 (Mali-G720)
-# with the per-arch files; each copy names its own functions mali_v10_*,
-# mali_v11_* or mali_v12_* (MALI_CSF_NAMES, vk/mali_arch.h).
+# Built at PAN_ARCH 10 (Mali-G610, G710), 11 (Mali-G615), 12 (Mali-G720) and
+# 13 (Mali-G925, G725) with the per-arch files; each copy names its own
+# functions mali_v10_* to mali_v13_* (MALI_CSF_NAMES, vk/mali_arch.h).
 _vk_csf_files = files(
   'vk/mali_cmd_buffer.c', 'vk/mali_cmd_dispatch.c', 'vk/mali_cmd_event.c',
   'vk/mali_cmd_query.c', 'vk/mali_query.c',
@@ -245,7 +245,7 @@ _vk_csf_files = files(
 )
 
 malisx2_vk_csf = {}
-foreach arch : ['10', '11', '12']
+foreach arch : ['10', '11', '12', '13']
   malisx2_vk_csf += {arch : static_library(
     'mali_vk_v' + arch,
     _vk_csf_files, _vk_per_arch_files,
@@ -261,6 +261,7 @@ endforeach
 malisx2_vk_v10 = malisx2_vk_csf['10']
 malisx2_vk_v11 = malisx2_vk_csf['11']
 malisx2_vk_v12 = malisx2_vk_csf['12']
+malisx2_vk_v13 = malisx2_vk_csf['13']
 
 # The files both job-manager back halves build, at PAN_ARCH 7 and 9:
 # command buffers, dispatches, render passes, the tiler heap, queries, the
@@ -339,9 +340,10 @@ endforeach
 # For the driver .so and the tests: the front half, the runtime, kbase, the
 # compiler. The waist behaviour is added by the user of the dependency.
 idep_mali_vk = declare_dependency(
-  link_whole : [malisx2_vk, malisx2_vk_v12, malisx2_vk_v11, malisx2_vk_v10, malisx2_vk_v9,
-                malisx2_vk_v7],
-  link_with : [malisx2_kbase, libpanfrost_pixel_format_by_arch['12'],
+  link_whole : [malisx2_vk, malisx2_vk_v13, malisx2_vk_v12, malisx2_vk_v11, malisx2_vk_v10,
+                malisx2_vk_v9, malisx2_vk_v7],
+  link_with : [malisx2_kbase, libpanfrost_pixel_format_by_arch['13'],
+               libpanfrost_pixel_format_by_arch['12'],
                libpanfrost_pixel_format_by_arch['11'],
                libpanfrost_pixel_format_by_arch['10'],
                libpanfrost_pixel_format_by_arch['9'],

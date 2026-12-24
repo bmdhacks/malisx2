@@ -286,8 +286,8 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
    if (tile < 16)
       tile *= 2;
    /* The effective tile size limit (pan_max_effective_tile_size): 32x32 on
-    * v10/v11, 16x16 on v7 and v9. v12 allows 64x64; it is held to 32x32,
-    * the size the tile-buffer layout here was written for. */
+    * v10/v11, 16x16 on v7 and v9. v12 and v13 allow 64x64; they are held to
+    * 32x32, the size the tile-buffer layout here was written for. */
    tile = MIN2(tile, PAN_ARCH >= 10 ? 32 * 32 : 16 * 16);
    r->tile_size = tile;
    r->cbuf_alloc = ALIGN_POT(rt_bytes * tile, 1024);
@@ -1073,6 +1073,17 @@ pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out
    }
 }
 
+#if PAN_ARCH >= 13
+/* Whether the depth tile buffer holds two tiles of the pass (panvk
+ * pan_fb_can_pipeline_zs, whose budget is half the buffer). */
+static bool
+two_zs_tiles_fit(const struct mali_cmd_buffer *cmd, const struct mali_render_state *r)
+{
+   const struct pan_model *model = mali_device_physical(cmd->dev)->model;
+   return sizeof(float) * r->samples * r->tile_size < model->tilebuffer.z_size / 2;
+}
+#endif
+
 static enum mali_pre_post_frame_shader_mode
 fix_frame_mode(enum mali_pre_post_frame_shader_mode mode, bool clean_tile)
 {
@@ -1128,6 +1139,15 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
          cfg.pre_frame_0 = fix_frame_mode(modes[0], always_preload);
          cfg.pre_frame_1 = fix_frame_mode(modes[1], always_preload);
          cfg.post_frame = MALI_PRE_POST_FRAME_SHADER_MODE_NEVER;
+#if PAN_ARCH >= 13
+         /* No depth prepass, the rest as panvk sets it beside that. The
+          * prepass of a tile can overlap the shading of the one before it
+          * only where the depth tile buffer holds both. */
+         cfg.hsr_prepass_enable = false;
+         cfg.hsr_prepass_interleaving_enable = two_zs_tiles_fit(cmd, r);
+         cfg.hsr_prepass_filter_enable = true;
+         cfg.hsr_hierarchical_optimizations_enable = true;
+#endif
 #if PAN_ARCH < 9
          /* Layer l's own frame shader DCDs (jm/panvk_vX_cmd_buffer.c:
           * dcd_pointer + layer * 3 Draw descriptors). */

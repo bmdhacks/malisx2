@@ -19,7 +19,7 @@
 #include "mali_queue.h"
 
 #if PAN_ARCH < 10
-#error "mali_cmd_draw_poly.c is written for the command-stream archs (v10, v11, v12)"
+#error "mali_cmd_draw_poly.c is written for the command-stream archs (v10 to v13)"
 #endif
 
 #if MALI_WITH_POLY

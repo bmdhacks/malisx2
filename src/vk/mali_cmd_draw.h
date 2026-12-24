@@ -5,7 +5,7 @@
 
 /*
  * What a draw puts in the vertex/tiler stream before its RUN_IDVS
- * (RUN_IDVS2 on v12), for
+ * (RUN_IDVS2 on v12 and v13), for
  * the direct draws (mali_cmd_draw.c) and the indirect ones
  * (mali_cmd_draw_indirect.c): the staging-register moves of the draw's
  * dirty state, collected and copied into the stream in one piece, the
@@ -23,12 +23,12 @@
 #include "mali_cmd_state.h"
 
 #if PAN_ARCH < 10
-#error "mali_cmd_draw.h is written for the command-stream archs (v10, v11, v12)"
+#error "mali_cmd_draw.h is written for the command-stream archs (v10 to v13)"
 #endif
 
 #define IDVS(reg) MALI_IDVS_SR_##reg
 
-/* The staging registers of a draw's resources. v12 names them per stage
+/* The staging registers of a draw's resources. v12 and v13 name them per stage
  * (one vertex shader, no position/varying pair: IDVS2); on v11 the vertex
  * stage reads group 0 for position and group 1 (SPD_1) for varyings, the
  * fragment stage group 2, both TSD_0 (run_idvs_ins). */
@@ -45,9 +45,14 @@
 #define IDVS_FS_SRT IDVS(SRT_2)
 #define IDVS_FS_SPD IDVS(SPD_2)
 #endif
+#if PAN_ARCH >= 13
+#define IDVS_PRIMITIVE_SIZE IDVS(LINE_WIDTH)
+#else
+#define IDVS_PRIMITIVE_SIZE IDVS(PRIMITIVE_SIZE)
+#endif
 
 /* The staging registers RUN_IDVS reads, by bit in
- * mali_gfx_draw_state::regs_valid: 0..65 on v12, whose last is OQ, and
+ * mali_gfx_draw_state::regs_valid: 0..65 on v12 and v13, whose last is OQ, and
  * 0..63 on v10 and v11, where OQ (46) is followed by VARY_SIZE, BLEND_DESC,
  * ZSD, INDEX_BUFFER, TILER_FLAGS, the DCD words and PRIMITIVE_SIZE. */
 #if PAN_ARCH >= 12
@@ -421,8 +426,9 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
       batch_move32(e, IDVS(TILER_FLAGS2), 0);
 #endif
       batch_move32(e, IDVS(VARY_SIZE), bd->vary_size);
-      /* Point size 1.0 unless the shader writes it; line width. */
-      batch_move32(e, IDVS(PRIMITIVE_SIZE),
+      /* Point size 1.0 unless the shader writes it; line width. On v13 the
+       * register is the line width alone, and points are 1.0 by default. */
+      batch_move32(e, IDVS_PRIMITIVE_SIZE,
                    fui(lines ? CLAMP(dyn->rs.line.width, 1.0f, MALI_MAX_LINE_WIDTH) : 1.0f));
       batch_move32(e, IDVS(GLOBAL_ATTRIBUTE_OFFSET), 0);
       batch_move64(e, IDVS(OQ), d->oq_addr);

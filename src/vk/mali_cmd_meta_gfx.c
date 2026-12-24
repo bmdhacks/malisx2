@@ -1540,20 +1540,22 @@ MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attac
    }
 #else
    struct mali_ptr dcd = mali_cmd_alloc(cmd, pan_size(DRAW), 64);
+   struct mali_draw_packed draw;
    if (!fs || !dcd.cpu ||
-       !MALI_PER_ARCH(meta_fs_dcd)(cmd, fs, &key, &push, NULL, 0, NULL, false, dcd.cpu)) {
+       !MALI_PER_ARCH(meta_fs_dcd)(cmd, fs, &key, &push, NULL, 0, NULL, false, &draw)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
+   memcpy(dcd.cpu, &draw, sizeof(draw));
 
    for (uint32_t i = 0; i < rectCount; i++) {
       if (unlikely(r->desc.view_mask)) {
          u_foreach_bit(view, r->desc.view_mask)
-            MALI_PER_ARCH(cmd_run_fullscreen)(cmd, dcd.gpu, &pRects[i].rect, view, 1);
+            MALI_PER_ARCH(cmd_run_fullscreen)(cmd, draw.opaque, dcd.gpu, &pRects[i].rect, view, 1);
          continue;
       }
-      MALI_PER_ARCH(cmd_run_fullscreen)(cmd, dcd.gpu, &pRects[i].rect, pRects[i].baseArrayLayer,
-                                        pRects[i].layerCount);
+      MALI_PER_ARCH(cmd_run_fullscreen)(cmd, draw.opaque, dcd.gpu, &pRects[i].rect,
+                                        pRects[i].baseArrayLayer, pRects[i].layerCount);
    }
 #endif
 }

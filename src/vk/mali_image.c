@@ -374,7 +374,7 @@ image_layout(struct mali_device *dev, struct mali_image *image,
                           "images of format %d are not supported", image->vk.format);
    const unsigned arch = pdev->arch;
    image->vk.drm_format_mod = choose_modifier(image, formats, arch, pdev->afbc, pCreateInfo);
-   /* CRC on the command-stream archs (v10, v11 and v12). Not on v7 and v9
+   /* CRC on the command-stream archs (v10 to v13). Not on v7 and v9
     * yet: the job manager cannot update the CRC state from the GPU, and the
     * CPU-side state it needs is not written yet. */
    const bool crc = mali_arch_is_csf(arch) &&

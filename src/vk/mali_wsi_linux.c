@@ -89,14 +89,23 @@ mali_wsi_init(struct mali_physical_device *pdev)
    pdev->drm_fd = -1;
    /* The display's DRM node: wsi_common_display enumerates its connectors
     * and planes on this fd and takes DRM master on it while a swapchain is
-    * bound to the display. The first card node that opens is the one; a
-    * handheld has exactly one. */
+    * bound to the display. The first card node with mode setting is the
+    * one; a handheld has exactly one. A node without it (a render-only
+    * device, or a display driver that did not come up) has no connectors to
+    * offer, and wsi_common_display would report it as out of memory. */
    char path[32];
    for (unsigned i = 0; i < 4 && pdev->drm_fd < 0; i++) {
       snprintf(path, sizeof(path), "/dev/dri/card%u", i);
       const int fd = open(path, O_RDWR | O_CLOEXEC);
       if (fd < 0)
          continue;
+      drmModeResPtr res = drmModeGetResources(fd);
+      if (!res) {
+         mesa_logd("malisx2: %s: no mode setting (%s)", path, strerror(errno));
+         close(fd);
+         continue;
+      }
+      drmModeFreeResources(res);
       /* wsi_common_display only keeps an fd that is already DRM master,
        * and drops master again straight away so another client (a
        * compositor, a VT switch) can take it; it re-takes master while a

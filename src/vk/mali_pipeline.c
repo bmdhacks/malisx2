@@ -975,7 +975,10 @@ fill_bind(struct mali_device *dev, struct mali_graphics_pipeline *p)
    bd->dcd0_oq = bk->dcd0[1];
    bd->dcd1 = bk->dcd1;
    bd->dcd2 = bk->dcd2;
-   bd->vary_size = p->fs ? p->vs->info.varyings.formats.generic_size_B : 0;
+   /* Without a fragment shader the varying shader is off, and nothing is
+    * stored. From v12 on there is one vertex shader, which stores what it was
+    * compiled with whether or not a fragment shader follows. */
+   bd->vary_size = p->fs || PAN_ARCH >= 12 ? p->vs->info.varyings.formats.generic_size_B : 0;
    bd->tls_size = bk->tls_size;
    bd->dynamic = bk->uses_dynamic_state;
    /* The last pre-rasterization stage may write no gl_Position: the

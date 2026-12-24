@@ -27,8 +27,9 @@ by the GPU's architecture when the device is created:
 | v10 | Mali-G310, G510, G610, G710 | command stream | 1.3 | |
 | v11 | Mali-G615, G715 | command stream | 1.3 | G615 (Anbernic RG 477V) |
 | v12 | Mali-G620, G720 | command stream | 1.3 | G720 (OPPO Reno 14 Pro, Android 16) |
+| v13 | Mali-G625, G725, G925 | command stream | 1.3 | G925 (Samsung Galaxy Tab S11, Android 16) |
 
-Midgard, the arch 6 Bifrost parts (G71, G72) and arch 13 on are not
+Midgard, the arch 6 Bifrost parts (G71, G72) and arch 14 on are not
 served. Per-part values (tile buffer sizes, anisotropic filtering, the
 Bifrost compiler's instruction forms) come from Mesa's GPU model table.
 Shaders are compiled with Mesa's kraid compiler (Mesa's Bifrost compiler on
@@ -37,12 +38,12 @@ v7); the driver is built on Mesa's shared Vulkan runtime.
 The aim is that a feature the driver offers is offered on every
 architecture that can run it: 4x MSAA, multiview, 16-bit and 64-bit shader
 types, extended dynamic state and Android hardware buffer import and export
-are the same from v7 to v12.
+are the same from v7 to v13.
 Each change is run through the Vulkan conformance suite on the G52, the G57
 and the G615, and through ARMSX2 speed and frame comparisons on the G57 and
 the G615.
 
-On v10, v11 and v12, geometry and tessellation shaders are run through
+From v10 on, geometry and tessellation shaders are run through
 Mesa's libpoly: geometry shaders by the vertex shader of the draw,
 tessellation by compute jobs on the vertex/tiler stream
 (`src/vk/cl/mali_tess.cl`). Patches whose tessellation levels are constant

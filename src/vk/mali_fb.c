@@ -287,7 +287,9 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
       tile *= 2;
    /* The effective tile size limit (pan_max_effective_tile_size): 32x32 on
     * v10/v11, 16x16 on v7 and v9. v12 and v13 allow 64x64; they are held to
-    * 32x32, the size the tile-buffer layout here was written for. */
+    * 32x32. On a G925, 64x64 tiles made six ARMSX2 scenes at 4x 1 % faster on
+    * average and none by 3 %. They also need a tiler hierarchy mask without
+    * the bins smaller than a tile (0xac). */
    tile = MIN2(tile, PAN_ARCH >= 10 ? 32 * 32 : 16 * 16);
    r->tile_size = tile;
    r->cbuf_alloc = ALIGN_POT(rt_bytes * tile, 1024);
@@ -1140,7 +1142,9 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
 #if PAN_ARCH >= 13
          /* No depth prepass, the rest as panvk sets it beside that. The
           * prepass of a tile can overlap the shading of the one before it
-          * only where the depth tile buffer holds both. */
+          * only where the depth tile buffer holds both. Hidden surface
+          * removal, with the prepass or without, changed the time of six
+          * ARMSX2 scenes at 4x by less than 1 % on average on a G925. */
          cfg.hsr_prepass_enable = false;
          cfg.hsr_prepass_interleaving_enable = two_zs_tiles_fit(cmd, r);
          cfg.hsr_prepass_filter_enable = true;

@@ -523,6 +523,10 @@ static const struct vk_device_extension_table mali_device_extensions = {
     * listed. */
    .EXT_memory_budget = true,
 
+   /* The extensible forms of vkMapMemory and vkUnmapMemory
+    * (mali_device_memory.c). */
+   .KHR_map_memory2 = true,
+
    /* Without it ARMSX2 de-indexes every flat-shaded draw on the CPU to
     * fake a last-vertex convention (up to 3x the vertices) instead of
     * just setting the pipeline's mode. Same hardware bit on v9 and v11;

@@ -10,6 +10,12 @@
  * vkMapMemory makes no kernel call. Cache maintenance only for the
  * CPU-cached type when the GPU is not ACE-coherent. dma-buf imports are
  * GPU-mapped through kbase and CPU-mapped through the dma-buf fd.
+ *
+ * VK_EXT_map_memory_placed: a SAME_VA mapping cannot be moved, its address
+ * is the GPU's too. When the application enabled memoryMapPlaced
+ * (mali_device::placed_alloc), host-visible memory is made from a dma-buf
+ * instead, which the CPU can map anywhere, and every vkMapMemory is a
+ * mapping of its own.
  */
 
 #include "mali_vk.h"
@@ -143,6 +149,58 @@ import_dmabuf(struct mali_device *dev, struct mali_device_memory *mem, int fd)
    return VK_SUCCESS;
 }
 
+/* Host-visible memory of a device with memoryMapPlaced: a dma-buf of our
+ * own, imported into kbase. Failures are logged whatever the runtime's debug
+ * settings, as in import_dmabuf: the application sees only an allocation
+ * that failed. */
+static VkResult
+alloc_placeable(struct mali_device *dev, struct mali_device_memory *mem)
+{
+   const bool cached = !(mem->props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+   int fd = -1;
+   VkResult result = dev->placed_alloc(dev, mem->vk.size, cached, &fd);
+   if (result != VK_SUCCESS) {
+      mesa_loge("malisx2: no %s dma-buf of %llu bytes for memory that can be mapped placed",
+                cached ? "cached" : "uncached", (unsigned long long)mem->vk.size);
+      return result;
+   }
+
+   enum mali_kbase_result r =
+      mali_kbase_import_dmabuf(dev->kbase, fd, MALI_KBASE_FLAGS_IMPORT, 0, true, &mem->bo);
+   if (r != MALI_KBASE_SUCCESS) {
+      mesa_loge("malisx2: kbase refused to import our dma-buf of %llu bytes: %s (errno %d)",
+                (unsigned long long)mem->vk.size, mali_kbase_result_str(r),
+                dev->kbase->import_errno);
+      result = vk_error(dev, alloc_result(r));
+      goto fail_fd;
+   }
+   void *cpu = MAP_FAILED;
+   if (mem->bo.size >= mem->vk.size)
+      cpu = mmap(NULL, mem->bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   if (cpu == MAP_FAILED) {
+      mesa_loge("malisx2: cannot map our dma-buf of %llu bytes (%llu wanted)",
+                (unsigned long long)mem->bo.size, (unsigned long long)mem->vk.size);
+      result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto fail_bo;
+   }
+   mem->placed_fd = fd;
+   mem->bo.cpu = cpu;
+   /* Cache maintenance is by address, through this view, as for our own
+    * cached memory. The flags kbase returns for an import do not say how the
+    * dma-buf is cached. */
+   mem->bo.attrs &= ~(MALI_KBASE_BO_CPU_CACHED | MALI_KBASE_BO_SYSTEM_COHERENT |
+                      MALI_KBASE_BO_KERNEL_SYNC);
+   if (cached)
+      mem->bo.attrs |= MALI_KBASE_BO_CPU_CACHED;
+   return VK_SUCCESS;
+
+fail_bo:
+   mali_kbase_free(dev->kbase, &mem->bo);
+fail_fd:
+   close(fd);
+   return result;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
                     const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMem)
@@ -192,7 +250,8 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
       struct AHardwareBuffer *ahb = ahb_info ? ahb_info->buffer : NULL;
       VkResult r = VK_SUCCESS;
       if (!ahb)
-         r = mali_android_alloc_ahb(dev, image, pAllocateInfo->allocationSize, &ahb);
+         r = mali_android_alloc_ahb(dev, image, pAllocateInfo->allocationSize,
+                                    MALI_AHB_USAGE_CPU_READ_OFTEN, &ahb);
       if (r != VK_SUCCESS)
          return r;
       int fd = -1;
@@ -268,6 +327,7 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    mem->dmabuf_fd = -1;
+   mem->placed_fd = -1;
    mem->props = pdev->memory.memoryTypes[type].propertyFlags;
 
    VkResult result;
@@ -311,6 +371,8 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
                          "memory export is not supported on Android");
       goto out;
 #endif
+   } else if (dev->placed_alloc && (mem->props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+      result = alloc_placeable(dev, mem);
    } else {
       struct mali_kbase_alloc_info ai = {.size = mem->vk.size};
       mali_memory_type_kbase_flags(pdev, type, &ai.flags, &ai.mem_class);
@@ -379,6 +441,12 @@ mali_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
       mali_kbase_bo_invalidate(dev->kbase, &mem->bo, mem->mapped_lo,
                                mem->mapped_hi - mem->mapped_lo);
    }
+   if (mem->own_map)
+      munmap(mem->own_map, mem->own_map_size);
+   if (mem->placed_fd >= 0) {
+      munmap(mem->bo.cpu, mem->bo.size);
+      close(mem->placed_fd);
+   }
 
    mali_kbase_free(dev->kbase, &mem->bo);
    if (mem->dmabuf_fd >= 0)
@@ -388,6 +456,30 @@ mali_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
       mali_android_ahb_ref(mem->ahb, false);
 #endif
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+}
+
+/*
+ * A mapping of [offset, offset + size) of fd, at placed or, when that is
+ * NULL, where the kernel likes. MAP_FAILED with errno on failure.
+ */
+static void *
+map_dmabuf(int fd, uint64_t offset, uint64_t size, void *placed)
+{
+   void *p = mmap(placed, size, PROT_READ | PROT_WRITE, MAP_SHARED | (placed ? MAP_FIXED : 0),
+                  fd, offset);
+   if (p == MAP_FAILED && placed) {
+      /* The kernel may have taken down what was at placed before the dma-buf
+       * refused. Reserve the range again, so that nothing else is mapped
+       * into the application's addresses. Without MAP_FIXED the address is a
+       * request, which is granted only if the range is free. */
+      const int err = errno;
+      void *r = mmap(placed, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                     -1, 0);
+      if (r != MAP_FAILED && r != placed)
+         munmap(r, size);
+      errno = err;
+   }
+   return p;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -408,9 +500,32 @@ mali_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
 
    const uint64_t offset = pMemoryMapInfo->offset;
    const uint64_t size = vk_device_memory_range(&mem->vk, offset, pMemoryMapInfo->size);
+   const VkMemoryMapPlacedInfoEXT *placed =
+      pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT ?
+         vk_find_struct_const(pMemoryMapInfo->pNext, MEMORY_MAP_PLACED_INFO_EXT) : NULL;
    uint8_t *base;
 
-   if (mem->dmabuf_fd >= 0) {
+   if (dev->placed_alloc) {
+      /* Our own dma-buf, or one the application imported. A placed map's
+       * offset is a multiple of the page size (minPlacedMemoryMapAlignment);
+       * another one's need not be. */
+      const uint64_t in_page = placed ? 0 : offset % sysconf(_SC_PAGESIZE);
+      void *p = map_dmabuf(mem->placed_fd >= 0 ? mem->placed_fd : mem->dmabuf_fd,
+                           offset - in_page, size + in_page,
+                           placed ? placed->pPlacedAddress : NULL);
+      if (p == MAP_FAILED)
+         return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                          "mmap of [0x%llx, +0x%llx) at %p failed: %s",
+                          (unsigned long long)offset, (unsigned long long)size,
+                          placed ? placed->pPlacedAddress : NULL, strerror(errno));
+      mem->own_map = p;
+      mem->own_map_size = size + in_page;
+      if (mem->dmabuf_fd >= 0)
+         dmabuf_sync(mem, DMA_BUF_SYNC_START);
+      base = (uint8_t *)p + in_page - offset;
+   } else if (placed) {
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "memoryMapPlaced is not enabled");
+   } else if (mem->dmabuf_fd >= 0) {
       if (!mem->dmabuf_map) {
          void *p = mmap(NULL, mem->vk.size, PROT_READ | PROT_WRITE, MAP_SHARED,
                         mem->dmabuf_fd, 0);
@@ -444,12 +559,24 @@ mali_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_UnmapMemory2KHR(VkDevice _device, const VkMemoryUnmapInfoKHR *pMemoryUnmapInfo)
 {
+   VK_FROM_HANDLE(mali_device, dev, _device);
    VK_FROM_HANDLE(mali_device_memory, mem, pMemoryUnmapInfo->memory);
 
    if (!mem || !mem->map)
       return VK_SUCCESS;
+   if (mem->own_map) {
+      if (!(pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT))
+         munmap(mem->own_map, mem->own_map_size);
+      else if (mmap(mem->own_map, mem->own_map_size, PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+         return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "cannot reserve %p: %s",
+                          mem->own_map, strerror(errno));
+      /* The addresses are the application's now. */
+      mem->own_map = NULL;
+   }
    /* No cache maintenance. The SAME_VA mapping stays: unmapping it
-    * would free the memory. The dma-buf mapping stays until vkFreeMemory. */
+    * would free the memory. The dma-buf mapping of a device without
+    * memoryMapPlaced stays until vkFreeMemory. */
    if (mem->dmabuf_fd >= 0)
       dmabuf_sync(mem, DMA_BUF_SYNC_END);
    mem->map = NULL;

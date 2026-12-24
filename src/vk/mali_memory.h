@@ -53,6 +53,16 @@ struct mali_device_memory {
     * import, so vkMapMemory maps this fd instead. */
    int dmabuf_fd;
    void *dmabuf_map;          /* mapping of dmabuf_fd, bo.size bytes */
+   /* On a device with memoryMapPlaced, the dma-buf our own host-visible
+    * memory is made from (-1 otherwise). bo.cpu is then the driver's view of
+    * all of it, mapped as long as the memory lives: index buffers on v7, host
+    * image copies, CRC tables and cache maintenance go through it as they do
+    * for other memory. The application's mapping is own_map. */
+   int placed_fd;
+   /* The CPU mapping vkMapMemory made for the application on such a device,
+    * NULL when not mapped. */
+   void *own_map;
+   size_t own_map_size;
    /* A scanout buffer (VK_KHR_display): allocated as a GBM buffer object on
     * the display's DRM node and imported here; dmabuf_fd is ours to close. */
    bool scanout;

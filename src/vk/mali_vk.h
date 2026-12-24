@@ -394,6 +394,12 @@ struct mali_device {
    /* This device's kbase context (a VkDevice owns one, as in the blob). */
    struct mali_kbase *kbase;
 
+   /* VK_EXT_map_memory_placed: set when the application enabled
+    * memoryMapPlaced, and then host-visible memory is made from the dma-buf
+    * this returns (mali_device_memory.c). size bytes at least, the CPU's
+    * mappings of it cached or not; the caller owns *fd. NULL otherwise. */
+   VkResult (*placed_alloc)(struct mali_device *dev, uint64_t size, bool cached, int *fd);
+
    /* The GPU's system timestamp is the CPU's CNTVCT_EL0, checked at device
     * creation when calibrated timestamps are enabled: VK_TIME_DOMAIN_DEVICE
     * reads the CPU register instead of asking kbase (mali_device.c). */

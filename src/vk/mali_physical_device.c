@@ -461,6 +461,12 @@ static const struct vk_device_extension_table mali_device_extensions = {
     * emulator's guest RAM read in place. Images are not importable. */
    .ANDROID_external_memory_android_hardware_buffer = true,
    .EXT_queue_family_foreign = true,
+   /* Host-visible memory at an address the application picks: with the
+    * feature enabled it is made from a gralloc dma-buf, which the CPU can map
+    * anywhere, uncached for the host-coherent type (mali_device_memory.c).
+    * Not on Linux, where no allocator is sure to give out uncached
+    * dma-bufs. */
+   .EXT_map_memory_placed = true,
 #else
    /* The Linux window system: Mesa's WSI owns the swapchain for a
     * VK_KHR_display surface (mali_wsi_linux.c). */
@@ -1637,6 +1643,14 @@ get_features(struct vk_features *f, uint32_t arch)
       /* VK_EXT_astc_decode_mode. */
       .decodeModeSharedExponent = false,
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      /* VK_EXT_map_memory_placed: an mmap of the dma-buf takes any page
+       * range, and an inaccessible mapping over it reserves the range. */
+      .memoryMapPlaced = true,
+      .memoryMapRangePlaced = true,
+      .memoryUnmapReserve = true,
+#endif
+
       /* VK_EXT_texel_buffer_alignment (the extension table). */
       .texelBufferAlignment = true,
 
@@ -2099,6 +2113,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       /* VK_KHR_maintenance4: a buffer has to fit one allocation
        * (mali_CreateBuffer). */
       .maxBufferSize = max_alloc,
+
+      /* VK_EXT_map_memory_placed: what mmap asks for. */
+      .minPlacedMemoryMapAlignment = sysconf(_SC_PAGESIZE),
 
       /* VK_EXT_texel_buffer_alignment: minTexelBufferOffsetAlignment for
        * every format, no single-texel relaxation. */

@@ -379,7 +379,7 @@ mali_android_import_ahb(struct mali_device *dev, const struct AHardwareBuffer *a
 
 VkResult
 mali_android_alloc_ahb(struct mali_device *dev, const struct mali_image *image, uint64_t size,
-                       struct AHardwareBuffer **out)
+                       uint64_t cpu_read, struct AHardwareBuffer **out)
 {
    struct mali_physical_device *pdev = mali_device_physical(dev);
    VkResult result = ahb_api(dev);
@@ -435,8 +435,7 @@ mali_android_alloc_ahb(struct mali_device *dev, const struct mali_image *image, 
          .height = 1,
          .layers = 1,
          .format = MALI_AHB_FORMAT_BLOB,
-         .usage = MALI_AHB_USAGE_GPU_DATA_BUFFER | MALI_AHB_USAGE_CPU_READ_OFTEN |
-                  MALI_AHB_USAGE_CPU_WRITE_OFTEN,
+         .usage = MALI_AHB_USAGE_GPU_DATA_BUFFER | cpu_read | MALI_AHB_USAGE_CPU_WRITE_OFTEN,
       };
    }
    *out = NULL;
@@ -457,6 +456,33 @@ mali_android_ahb_ref(struct AHardwareBuffer *ahb, bool acquire)
       ahb_acquire(ahb);
    else
       ahb_release(ahb);
+}
+
+/*
+ * How gralloc's memory is cached follows from the CPU read usage.
+ * READ_RARELY is uncached: the CPU and the GPU see each other's writes with
+ * no maintenance, as the host-coherent memory type promises. READ_OFTEN is
+ * cached, for the type the application flushes and invalidates.
+ *
+ * Only the dma-buf is kept: its fd and the import keep it alive, and one fd
+ * per allocation is fewer than a hardware buffer's handle holds.
+ */
+VkResult
+mali_android_alloc_placeable(struct mali_device *dev, uint64_t size, bool cached, int *fd)
+{
+   struct AHardwareBuffer *ahb;
+   VkResult result =
+      mali_android_alloc_ahb(dev, NULL, size,
+                             cached ? MALI_AHB_USAGE_CPU_READ_OFTEN : MALI_AHB_USAGE_CPU_READ_RARELY,
+                             &ahb);
+   if (result == VK_SUCCESS) {
+      uint64_t fd_size;
+      result = mali_android_import_ahb(dev, ahb, NULL, fd, &fd_size);
+      mali_android_ahb_ref(ahb, false);
+   }
+   /* The application gave us no handle to call invalid: to it this is an
+    * ordinary allocation that failed. */
+   return result == VK_SUCCESS ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
 static void

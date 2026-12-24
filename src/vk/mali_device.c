@@ -36,7 +36,9 @@
 #include "mali_layout_check.h"
 #include "mali_pipeline.h"
 
-#ifndef __ANDROID__
+#ifdef __ANDROID__
+#include "mali_wsi.h"
+#else
 #include "wsi_common.h"
 #endif
 
@@ -530,6 +532,10 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_dispatch_table_from_entrypoints(&dev->vk.dispatch_table,
                                              &mali_waist_device_entrypoints, false);
    mali_cpuprof_install(&dev->vk.dispatch_table);
+#ifdef __ANDROID__
+   if (dev->vk.enabled_features.memoryMapPlaced)
+      dev->placed_alloc = mali_android_alloc_placeable;
+#endif
 
    /* The queue requests are checked before the kernel is touched. One
     * family, MALI_QUEUE_COUNT queues, no protected queues. */

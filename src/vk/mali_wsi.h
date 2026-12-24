@@ -45,6 +45,7 @@ struct mali_queue;
 #define MALI_AHB_FORMAT_R16_UINT           0x39
 #define MALI_AHB_FORMAT_R16G16_UINT        0x3a
 
+#define MALI_AHB_USAGE_CPU_READ_RARELY    0x2ull
 #define MALI_AHB_USAGE_CPU_READ_OFTEN     0x3ull
 #define MALI_AHB_USAGE_CPU_WRITE_OFTEN    0x30ull
 #define MALI_AHB_USAGE_GPU_SAMPLED_IMAGE  0x100ull
@@ -245,10 +246,15 @@ VkResult mali_android_bind_native_buffer(struct mali_device *dev, struct mali_im
 VkResult mali_android_import_ahb(struct mali_device *dev, const struct AHardwareBuffer *ahb,
                                  struct mali_image *image, int *fd, uint64_t *size);
 /* A new AHardwareBuffer for memory allocated for export: one the dedicated
- * image can be imported from (linear, no-AFBC usage), or a BLOB of size
- * bytes without an image. *out holds the one reference. */
+ * image can be imported from (linear, no-AFBC usage), or without an image a
+ * BLOB of size bytes with cpu_read, one of the CPU_READ usages. *out holds
+ * the one reference. */
 VkResult mali_android_alloc_ahb(struct mali_device *dev, const struct mali_image *image,
-                                uint64_t size, struct AHardwareBuffer **out);
+                                uint64_t size, uint64_t cpu_read, struct AHardwareBuffer **out);
+/* The dma-buf of a new BLOB of size bytes, for memory the application may
+ * map where it likes (mali_device::placed_alloc). *fd is the caller's. */
+VkResult mali_android_alloc_placeable(struct mali_device *dev, uint64_t size, bool cached,
+                                      int *fd);
 /* AHardwareBuffer_acquire or _release. */
 void mali_android_ahb_ref(struct AHardwareBuffer *ahb, bool acquire);
 #endif

@@ -291,17 +291,40 @@ map_tracking_page(struct mali_kbase *kb)
    return MALI_KBASE_SUCCESS;
 }
 
+/* The GPU's address space in pages. */
+static uint64_t
+gpu_va_pages(const struct mali_kbase *kb)
+{
+   const uint32_t bits = kb->props.va_bits;
+   return (bits && bits < 64 ? 1ull << bits : UINT64_MAX) >> KB_PAGE_SHIFT;
+}
+
+/*
+ * The executable zone's size: an eighth of the GPU's address space, at most
+ * 4 GiB. A job-manager kernel cuts the zone off the end of the SAME_VA zone,
+ * where all other memory goes, and with 33 VA bits (Mali-G31) the full 4 GiB
+ * would be half of everything. From 35 bits on it is the full 4 GiB. The
+ * zone ends at a power of two (2^va_bits, or less where the CPU has fewer
+ * address bits) and its size is one, so it never crosses a 4 GiB boundary.
+ */
+static uint64_t
+exec_va_pages(const struct mali_kbase *kb)
+{
+   const uint64_t eighth = gpu_va_pages(kb) / 8;
+   return eighth < KB_EXEC_VA_PAGES ? eighth : KB_EXEC_VA_PAGES;
+}
+
 static enum mali_kbase_result
 exec_init(struct mali_kbase *kb)
 {
    /* On r44p1 CSF kernels the executable zone always exists and this only
-    * validates the size; the blob issues it anyway, with the full 4 GiB,
-    * and so do we. Job-manager kernels before 11.13 have no such ioctl and
-    * no executable zone on a 64-bit context: shader code is SAME_VA there
+    * validates the size; the blob issues it anyway, and so do we.
+    * Job-manager kernels before 11.13 have no such ioctl and no executable
+    * zone on a 64-bit context: shader code is SAME_VA there
     * (mali_kbase_has_exec_zone, mem.c). */
    if (!mali_kbase_has_exec_zone(kb))
       return MALI_KBASE_SUCCESS;
-   struct kb_ioctl_mem_exec_init ei = {.va_pages = KB_EXEC_VA_PAGES};
+   struct kb_ioctl_mem_exec_init ei = {.va_pages = exec_va_pages(kb)};
    long ret = kb_ioctl(kb, KB_IOCTL_MEM_EXEC_INIT, &ei);
    if (ret < 0) {
       KB_LOG(kb, "MEM_EXEC_INIT failed: %s", strerror((int)-ret));
@@ -352,7 +375,7 @@ jit_init(struct mali_kbase *kb)
    }
    if (ret == -ENOMEM && kb->frontend == MALI_KBASE_FRONTEND_JM) {
       /* The kernel cuts the JIT zone from the end of the SAME_VA zone (at
-       * most 2^(GPU VA bits) bytes, less the 4 GiB executable zone) and
+       * most 2^(GPU VA bits) bytes, less the executable zone) and
        * answers ENOMEM when KB_JIT_VA_PAGES does not fit
        * (kbase_region_tracker_init_jit_64), as on the RK3568's Mali-G52.
        * The job-manager path issues no JIT soft jobs and allocates only

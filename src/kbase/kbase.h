@@ -428,7 +428,7 @@ unsigned mali_kbase_mem_class_group(enum mali_kbase_mem_class c);
    (MALI_KBASE_FLAGS_PROT_ALL | KB_MEM_COHERENT_SYSTEM | KB_MEM_CSF_EVENT)
 /* Thread-local storage. */
 #define MALI_KBASE_FLAGS_TLS MALI_KBASE_FLAGS_PROT_ALL
-/* Shader code: lands in the 4 GiB executable zone; never SAME_VA, never
+/* Shader code: lands in the executable zone; never SAME_VA, never
  * GPU-writable, CPU-uncached. */
 #define MALI_KBASE_FLAGS_PROGRAM \
    (KB_MEM_PROT_CPU_RD | KB_MEM_PROT_CPU_WR | KB_MEM_PROT_GPU_RD | KB_MEM_PROT_GPU_EX)
@@ -486,7 +486,8 @@ mali_kbase_alloc(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info
                  struct mali_kbase_bo *bo);
 
 /* Shader code: MALI_KBASE_FLAGS_PROGRAM, class PROGRAM, CPU-mapped. The
- * kernel places it in the executable zone [2^47, 2^47 + 4 GiB). */
+ * kernel places it in the executable zone: [2^47, 2^47 + 4 GiB) on r44p1
+ * CSF kernels, the end of the GPU's address space on job-manager ones. */
 enum mali_kbase_result
 mali_kbase_alloc_program(struct mali_kbase *kb, uint64_t size,
                          struct mali_kbase_bo *bo);

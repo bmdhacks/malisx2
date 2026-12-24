@@ -9,7 +9,7 @@
  * has two:
  *
  *  - the executable pool: shader code, MALI_KBASE_FLAGS_PROGRAM, class
- *    PROGRAM. kbase puts it in the 4 GiB executable zone; one slab is at
+ *    PROGRAM. kbase puts it in the executable zone; one slab is at
  *    most 16 MiB, the largest GPU_EX allocation the G615 kernel accepts;
  *  - the pipeline descriptor pool: the 32-byte Shader Program Descriptors
  *    and other small read-only descriptors pipelines own, CPU-uncached,

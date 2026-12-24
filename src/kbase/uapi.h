@@ -495,7 +495,8 @@ union kb_ioctl_get_cpu_gpu_timeinfo {
 #define KB_JIT_MAX_ALLOCATIONS 255
 #define KB_JIT_TRIM_LEVEL      5
 
-/* MEM_EXEC_INIT: the blob asks for the whole 4 GiB executable zone. */
+/* MEM_EXEC_INIT: the largest executable zone, 4 GiB. The blob always asks
+ * for it; we ask for less on a GPU with few address bits (exec_va_pages). */
 #define KB_EXEC_VA_PAGES (1ull << (32 - KB_PAGE_SHIFT))
 
 /* ---------------------------------------------------------------------- */

@@ -111,8 +111,8 @@ slab_create(struct mali_bo_pool *pool, uint64_t min_size,
 
    if (pool->within_4g &&
        (slab->bo.gpu_va >> 32) != ((slab->bo.gpu_va + slab->bo.size - 1) >> 32)) {
-      /* The executable zone is one aligned 4 GiB window, so the kernel
-       * never does this; refuse rather than hand out code that cannot
+      /* The executable zone lies in one aligned 4 GiB window, so the
+       * kernel never does this; refuse rather than hand out code that cannot
        * reach its constants. */
       mesa_loge("%s pool: slab at 0x%llx crosses a 4 GiB boundary", pool->name,
                 (unsigned long long)slab->bo.gpu_va);

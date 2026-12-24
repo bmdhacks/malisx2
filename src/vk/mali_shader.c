@@ -13,7 +13,7 @@
  * model; v7 follows its PAN_ARCH < 9 path. Left out: cooperative matrices,
  * YCbCr, tile images, pipeline executables. Where the code goes differs
  * from panvk: shader code in the device's executable pool (kbase GPU_EX
- * memory in the 4 GiB executable zone, 128-byte aligned), SPDs (RSDs on
+ * memory in the executable zone, 128-byte aligned), SPDs (RSDs on
  * v7) in the pipeline descriptor pool.
  *
  * v9 and v11 differ here only in the uniform-buffer words pushed into FAU

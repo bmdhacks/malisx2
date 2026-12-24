@@ -165,7 +165,8 @@ struct kb_jm_stream_create {
 /* MEM_IMPORT as Huawei's job-manager kernels (Kirin) define it: the
  * standard request plus one input field, so the struct is 32 bytes and the
  * ioctl number differs from the standard one, which these kernels answer
- * with ENOTTY. header_page_number is the page from which the kernel
+ * with ENOTTY. A command-stream kernel that answers the same way gets this
+ * request too (mem.c). header_page_number is the page from which the kernel
  * scrambles the buffer's addresses (for compressed-framebuffer headers);
  * 0 means no page is scrambled. */
 union kb_jm_ioctl_mem_import_huawei {

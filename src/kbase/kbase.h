@@ -282,10 +282,13 @@ struct mali_kbase {
    /* Job manager only: MEM_JIT_INIT failed with ENOMEM (no room for the
     * zone in the GPU's VA) and the context runs without a JIT zone. */
    bool jm_no_jit;
-   /* Job manager only: the kernel answered MEM_IMPORT only in Huawei's
-    * 32-byte form, so imports skip the standard request. Set by the first
-    * import that finds out; read and written with relaxed atomics. */
-   bool jm_huawei_mem_import;
+   /* The kernel answered MEM_IMPORT only in Huawei's 32-byte form, so
+    * imports skip the standard request. Set by the first import that finds
+    * out; read and written with relaxed atomics. */
+   bool huawei_mem_import;
+   /* The errno the kernel refused the last dma-buf import with (0: it did
+    * not), for the caller's error message. */
+   int import_errno;
    /* Command stream only. csf_mem_group_ok: an allocation in a nonzero
     * memory group has succeeded. csf_mem_group_0_only: before any had, one
     * failed with ENOMEM where group 0 did not (Google's Tensor kernels,

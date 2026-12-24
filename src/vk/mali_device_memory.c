@@ -117,8 +117,9 @@ import_dmabuf(struct mali_device *dev, struct mali_device_memory *mem, int fd)
       mali_kbase_import_dmabuf(dev->kbase, fd, MALI_KBASE_FLAGS_IMPORT, 0, true, &mem->bo);
    if (r != MALI_KBASE_SUCCESS) {
       mesa_loge("malisx2: kbase refused to import dma-buf fd %d (%llu bytes wanted, the fd says "
-                "%lld): %s", fd, (unsigned long long)mem->vk.size,
-                (long long)mali_dmabuf_fd_size(fd), mali_kbase_result_str(r));
+                "%lld): %s (errno %d)", fd, (unsigned long long)mem->vk.size,
+                (long long)mali_dmabuf_fd_size(fd), mali_kbase_result_str(r),
+                dev->kbase->import_errno);
       return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                        "cannot import dma-buf fd %d: %s", fd, mali_kbase_result_str(r));
    }

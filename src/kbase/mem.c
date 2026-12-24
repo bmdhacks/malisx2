@@ -510,18 +510,19 @@ mali_kbase_free(struct mali_kbase *kb, struct mali_kbase_bo *bo)
 }
 
 /*
- * MEM_IMPORT. Huawei's job-manager kernels take a 32-byte request with a
- * different ioctl number and answer the standard one with ENOTTY; on a
- * job-manager kernel that does, retry in Huawei's form and keep using it.
+ * MEM_IMPORT. Huawei's kernels (Kirin) take a 32-byte request with a
+ * different ioctl number and answer the standard one with ENOTTY. Every
+ * other kernel has the standard request, so on ENOTTY retry in Huawei's
+ * form, and keep using it if the kernel takes it.
  * header_page_number stays 0: nothing in the buffer is scrambled.
  */
 static long
 mem_import_ioctl(struct mali_kbase *kb, union kb_ioctl_mem_import *im)
 {
-   bool huawei = __atomic_load_n(&kb->jm_huawei_mem_import, __ATOMIC_RELAXED);
+   bool huawei = __atomic_load_n(&kb->huawei_mem_import, __ATOMIC_RELAXED);
    if (!huawei) {
       long ret = kb_ioctl(kb, KB_IOCTL_MEM_IMPORT, im);
-      if (ret != -ENOTTY || kb->frontend != MALI_KBASE_FRONTEND_JM)
+      if (ret != -ENOTTY)
          return ret;
    }
 
@@ -535,7 +536,7 @@ mem_import_ioctl(struct mali_kbase *kb, union kb_ioctl_mem_import *im)
    if (ret == -ENOTTY)
       return ret;
    if (!huawei) {
-      __atomic_store_n(&kb->jm_huawei_mem_import, true, __ATOMIC_RELAXED);
+      __atomic_store_n(&kb->huawei_mem_import, true, __ATOMIC_RELAXED);
       KB_LOG(kb, "MEM_IMPORT: the kernel takes Huawei's 32-byte request; using it from now on");
    }
    if (ret >= 0) {
@@ -555,6 +556,7 @@ mali_kbase_import_dmabuf(struct mali_kbase *kb, int fd, uint64_t flags,
    if (!kb || !bo || fd < 0)
       return MALI_KBASE_ERROR_INVALID_ARGUMENT;
    memset(bo, 0, sizeof(*bo));
+   kb->import_errno = 0;
 
    flags &= ~KB_MEM_NEED_MMAP;
    if (flags & ~KB_MEM_FLAGS_INPUT_MASK)
@@ -570,6 +572,7 @@ mali_kbase_import_dmabuf(struct mali_kbase *kb, int fd, uint64_t flags,
    im.in.padding = padding_pages;
    long ret = mem_import_ioctl(kb, &im);
    if (ret < 0) {
+      kb->import_errno = (int)-ret;
       KB_LOG(kb, "MEM_IMPORT of dma-buf fd %d, flags 0x%llx failed: %s", fd,
              (unsigned long long)flags, strerror((int)-ret));
       return kb_result_from_errno((int)-ret, KB_ERRNO_DEVICE_MEMORY);
@@ -595,6 +598,7 @@ mali_kbase_import_dmabuf(struct mali_kbase *kb, int fd, uint64_t flags,
    if (sticky_map) {
       ret = sticky(kb, KB_IOCTL_STICKY_RESOURCE_MAP, bo->gpu_va);
       if (ret < 0) {
+         kb->import_errno = (int)-ret;
          KB_LOG(kb, "STICKY_RESOURCE_MAP 0x%llx failed: %s",
                 (unsigned long long)bo->gpu_va, strerror((int)-ret));
          mali_kbase_free(kb, bo);

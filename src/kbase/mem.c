@@ -295,8 +295,8 @@ alloc_plain(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info, uin
 }
 
 /*
- * One MEM_ALLOC_EX of the given flags. Some MediaTek command-stream
- * kernels (UK 1.18 on the Dimensity 8100) do not have it and answer
+ * One MEM_ALLOC_EX of the given flags. Command-stream kernels before UK 1.9,
+ * and MediaTek's r32p1 ones that answer 1.18, do not have it and answer
  * ENOTTY; there the allocation goes through the plain MEM_ALLOC, and so
  * does every later one.
  */

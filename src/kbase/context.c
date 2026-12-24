@@ -11,7 +11,7 @@
  *   blob step                          here
  *   2  open + VERSION_CHECK            open, version handshake
  *   3  SET_FLAGS                       SET_FLAGS
- *   4  tracking page (UK < 1.18)       not needed from UK 1.18
+ *   4  tracking page (UK < 1.18)       same
  *   5  GET_GPUPROPS                    GET_GPUPROPS + decode
  *   7  CS_GET_GLB_IFACE (twice)        same
  *   8  GPU ID vs supported list        left to the caller
@@ -57,13 +57,13 @@ open_device(struct mali_kbase *kb, const char *path)
 }
 
 /*
- * We propose UK 1.20, the r44p1 CSF interface, and accept 1.18 to 1.20
+ * We propose UK 1.20, the r44p1 CSF interface, and accept 1.5 to 1.20
  * back. The kernel answers min(its minor, ours) when the major matches and
  * its own version otherwise, so "1.20" means "a CSF kernel at 1.20 or
- * newer" (the RG 477V is 1.21). MediaTek r32p1 answers 1.18 but needs the
- * older allocation, heap and group requests. Each falls back on ENOTTY.
- * Below 1.18 a tracking page must be mapped before any allocation, so we
- * refuse those kernels here.
+ * newer" (the RG 477V is 1.21). Below 1.18 the tracking page is mapped
+ * right after SET_FLAGS. The allocation, heap and group requests that
+ * changed after 1.5 each fall back to the older form on ENOTTY, which also
+ * covers MediaTek's r32p1, a 1.5 interface that answers 1.18.
  *
  * If that check fails with EPERM, the kernel is a job-manager one: it
  * reserves this ioctl number and answers it with EPERM without touching
@@ -265,21 +265,29 @@ map_user_reg_page(struct mali_kbase *kb)
 
 /*
  * BASE_MEM_MAP_TRACKING_HANDLE: on a job-manager kernel older than UK 11.38
- * (every one we accept, 11.7 to 11.36) an allocation before this mapping
- * exists fails with EINVAL (kbase_mem_allow_alloc), and munmapping it again
- * blocks allocation once more. We never touch the mapping's contents
- * (PROT_NONE); mali_kbase_destroy unmaps it.
+ * (we propose 11.36, so on every one) and on a command-stream kernel older
+ * than UK 1.18, an allocation or any other mapping made before this one
+ * fails with EINVAL, and munmapping it again blocks them once more. We
+ * never touch the mapping's contents (PROT_NONE); mali_kbase_destroy unmaps
+ * it.
  */
+static bool
+needs_tracking_page(const struct mali_kbase *kb)
+{
+   return kb->frontend == MALI_KBASE_FRONTEND_JM ||
+          kb->uk_minor < KB_UK_NO_TRACKING_PAGE_MINOR;
+}
+
 static enum mali_kbase_result
-jm_map_tracking_page(struct mali_kbase *kb)
+map_tracking_page(struct mali_kbase *kb)
 {
    void *p = kb->backend->mmap(kb->backend->priv, KB_PAGE_SIZE, PROT_NONE, kb->fd,
                                KB_MEM_MAP_TRACKING_HANDLE);
    if (p == MAP_FAILED) {
-      KB_LOG(kb, "mapping the job-manager tracking page failed: %s", strerror(errno));
+      KB_LOG(kb, "mapping the tracking page failed: %s", strerror(errno));
       return MALI_KBASE_ERROR_MAP_FAILED;
    }
-   kb->jm_tracking_page = p;
+   kb->tracking_page = p;
    return MALI_KBASE_SUCCESS;
 }
 
@@ -374,8 +382,8 @@ release(struct mali_kbase *kb)
                 mali_kbase_result_str(r));
    }
    /* An abandoned context keeps every mapping (mali_kbase_abandon). */
-   if (kb->jm_tracking_page && !kb->abandoned)
-      kb->backend->munmap(kb->backend->priv, kb->jm_tracking_page, KB_PAGE_SIZE);
+   if (kb->tracking_page && !kb->abandoned)
+      kb->backend->munmap(kb->backend->priv, kb->tracking_page, KB_PAGE_SIZE);
    if (kb->user_reg_page)
       kb->backend->munmap(kb->backend->priv, (void *)kb->user_reg_page, KB_PAGE_SIZE);
    free(kb->glb.groups);
@@ -418,8 +426,8 @@ mali_kbase_create(const struct mali_kbase_create_info *info, struct mali_kbase *
       r = version_handshake(kb);
    if (r == MALI_KBASE_SUCCESS)
       r = set_flags(kb, info->mmu_group);
-   if (r == MALI_KBASE_SUCCESS && kb->frontend == MALI_KBASE_FRONTEND_JM)
-      r = jm_map_tracking_page(kb);
+   if (r == MALI_KBASE_SUCCESS && needs_tracking_page(kb))
+      r = map_tracking_page(kb);
    if (r == MALI_KBASE_SUCCESS)
       r = load_gpu_props(kb);
    if (r == MALI_KBASE_SUCCESS && kb->frontend == MALI_KBASE_FRONTEND_CSF)

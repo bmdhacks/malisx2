@@ -30,14 +30,19 @@
 
 /* The UK (user-kernel) interface version we propose. The kernel answers a
  * VERSION_CHECK with min(its minor, our minor) for major 1. We accept
- * answers from KB_UK_MIN_MINOR up. Standard 1.19 added the 112-byte
- * QUEUE_GROUP_CREATE. Some vendor kernels report 1.18 but support only
- * earlier forms of individual requests.
- * Below 1.18 the tracking page has to be mapped before any allocation,
- * which we do not do. */
+ * answers from KB_UK_MIN_MINOR (DDK r32p1) up. What differs on the way up,
+ * for the requests we make:
+ *   - 1.7 grew QUEUE_GROUP_CREATE from 32 to 40 bytes, 1.19 to 112;
+ *   - 1.9 added MEM_ALLOC_EX;
+ *   - 1.14 added buf_desc_va to TILER_HEAP_INIT;
+ *   - before 1.18 the kernel refuses every allocation and mapping until the
+ *     tracking page is mapped.
+ * Some vendor kernels report 1.18 but have only the 1.5 forms of these
+ * requests, so each falls back on ENOTTY and not on the minor alone. */
 #define KB_UK_VERSION_MAJOR 1
 #define KB_UK_VERSION_MINOR 20
-#define KB_UK_MIN_MINOR 18
+#define KB_UK_MIN_MINOR 5
+#define KB_UK_NO_TRACKING_PAGE_MINOR 18
 #define KB_UK_GROUP_CREATE_112_MINOR 19
 
 #define KB_IOCTL_TYPE 0x80

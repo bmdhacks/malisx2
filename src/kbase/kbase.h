@@ -255,15 +255,14 @@ struct mali_kbase {
    const struct mali_kbase_backend *backend;
    int fd;
    enum mali_kbase_frontend frontend;
-   uint16_t uk_major, uk_minor;  /* negotiated: 1.18 to 1.20 on CSF, 11.7 to 11.36 on JM */
+   uint16_t uk_major, uk_minor;  /* negotiated: 1.5 to 1.20 on CSF, 11.7 to 11.36 on JM */
    struct mali_kbase_gpu_props props;
    struct mali_kbase_glb_iface glb;          /* CSF only; zero on JM */
    /* The GPU's user register page, mapped read-only. CSF only; NULL on JM. */
    const volatile uint32_t *user_reg_page;
-   /* The job-manager tracking-page mapping (BASE_MEM_MAP_TRACKING_HANDLE),
-    * kept only so mali_kbase_destroy can munmap it. Job manager only; NULL
-    * on CSF. */
-   void *jm_tracking_page;
+   /* The tracking-page mapping (BASE_MEM_MAP_TRACKING_HANDLE), kept only so
+    * mali_kbase_destroy can munmap it. NULL on CSF from UK 1.18. */
+   void *tracking_page;
    /* Job manager only: how JOB_SUBMIT takes an atom, as mali_kbase_create
     * found it. Each atom goes in as the first jm_atom_size bytes of the
     * kernel's struct, which the minor picks (base_jd_atom_v2, struct
@@ -295,7 +294,7 @@ struct mali_kbase {
    bool csf_mem_group_ok;
    bool csf_mem_group_0_only;
    /* Command stream only: the kernel answered MEM_ALLOC_EX with ENOTTY
-    * (MediaTek's UK 1.18 kernels on the Dimensity 8100, MT6895), so
+    * (before UK 1.9, and MediaTek's r32p1 kernels that answer 1.18), so
     * allocations go through the plain MEM_ALLOC. Set by the first
     * allocation that finds out; read and written with relaxed atomics. */
    bool csf_no_mem_alloc_ex;
@@ -312,11 +311,11 @@ struct mali_kbase {
  * Open the device and set up a context. mali_kbase_create works out which
  * frontend the kernel speaks:
  *
- *   1. VERSION_CHECK (ioctl 52) proposing 1.20 and accepting 1.18 to 1.20
+ *   1. VERSION_CHECK (ioctl 52) proposing 1.20 and accepting 1.5 to 1.20
  *      back. On a matching answer the frontend is CSF and the rest of the
- *      sequence is the blob's CSF order: SET_FLAGS, GET_GPUPROPS,
- *      CS_GET_GLB_IFACE, map the user register page, MEM_EXEC_INIT,
- *      MEM_JIT_INIT (trim level 5).
+ *      sequence is the blob's CSF order: SET_FLAGS, map the tracking page
+ *      (below 1.18 only), GET_GPUPROPS, CS_GET_GLB_IFACE, map the user
+ *      register page, MEM_EXEC_INIT, MEM_JIT_INIT (trim level 5).
  *   2. Otherwise, VERSION_CHECK (ioctl 0) proposing 11.36 on the same fd
  *      and accepting 11.7 to 11.36 back:
  *      each frontend's kernel answers the other's version-check ioctl

@@ -53,12 +53,12 @@ mali_kbase_group_create(struct mali_kbase *kb,
 
    long ret;
    if (kb->uk_minor < KB_UK_GROUP_CREATE_112_MINOR) {
-      /* The 1.18 form is the first 40 bytes of the current one. */
+      /* The 1.7 to 1.18 form is the first 40 bytes of the current one. */
       union kb_ioctl_cs_queue_group_create_1_18 old;
       memcpy(&old, &gc, sizeof(old));
       ret = kb_ioctl(kb, KB_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &old);
       if (ret == -ENOTTY) {
-         /* r32p1 treats csi_handlers as padding and stops before dvs_buf. */
+         /* Before 1.7: csi_handlers is padding, and it stops before dvs_buf. */
          ret = kb_ioctl(kb, KB_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &gc);
       } else if (ret >= 0) {
          memcpy(&gc.out, &old.out, sizeof(old.out));
@@ -253,8 +253,8 @@ mali_kbase_tiler_heap_init(struct mali_kbase *kb,
    hi.in.group_id = info->group_id;
    hi.in.buf_desc_va = info->buf_desc_va;
    long ret = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT, &hi);
-   /* The r32p1 form ends before buf_desc_va. */
-   if (ret == -ENOTTY && kb->uk_minor == 18)
+   /* Before 1.14 the request ends before buf_desc_va. */
+   if (ret == -ENOTTY && kb->uk_minor <= 18)
       ret = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT_1_13, &hi);
    if (ret < 0) {
       KB_LOG(kb, "CS_TILER_HEAP_INIT (%u x %u bytes, max %u) failed: %s",

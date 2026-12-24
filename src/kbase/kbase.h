@@ -485,6 +485,12 @@ enum mali_kbase_result
 mali_kbase_alloc(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info,
                  struct mali_kbase_bo *bo);
 
+/* Job manager only: the size of the SAME_VA zone, where everything but
+ * shader code goes: the GPU's address space less the executable and JIT
+ * zones. Less of it can be free: the process has other mappings there, and
+ * the CPU may have fewer address bits than the GPU. */
+uint64_t mali_kbase_jm_same_va_size(const struct mali_kbase *kb);
+
 /* Shader code: MALI_KBASE_FLAGS_PROGRAM, class PROGRAM, CPU-mapped. The
  * kernel places it in the executable zone: [2^47, 2^47 + 4 GiB) on r44p1
  * CSF kernels, the end of the GPU's address space on job-manager ones. */

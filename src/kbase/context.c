@@ -392,6 +392,17 @@ jit_init(struct mali_kbase *kb)
    return MALI_KBASE_SUCCESS;
 }
 
+uint64_t
+mali_kbase_jm_same_va_size(const struct mali_kbase *kb)
+{
+   uint64_t pages = gpu_va_pages(kb);
+   if (mali_kbase_has_exec_zone(kb))
+      pages -= exec_va_pages(kb);
+   if (!kb->jm_no_jit)
+      pages -= KB_JIT_VA_PAGES;
+   return pages << KB_PAGE_SHIFT;
+}
+
 static void
 release(struct mali_kbase *kb)
 {

@@ -1159,6 +1159,11 @@ struct mali_jm_atom_info {
  * submissions, and the next pass cannot tile while the earlier ones
  * shade. Then the ring doubles. An application with few passes that the
  * ring keeps up with stays at 4 slots and 8 MiB.
+ *
+ * On a GPU with few address bits the ring stops earlier, at half of the
+ * address space the kernel has for memory (mali_jm_heap_init), but never
+ * below MALI_JM_HEAP_SLOTS: with 33 bits v7 gets 14 slots and v9 4, with 34
+ * and 35 bits v9 gets 7 and 14.
  */
 #define MALI_JM_HEAP_SLOTS_MAX 32
 #define MALI_JM_HEAP_SLOTS 4
@@ -1178,8 +1183,9 @@ struct mali_jm_heap {
    uint32_t next;           /* the slot the next batch takes */
    uint32_t count;          /* slots in the ring now; written under lock */
    /* The most slots the ring may grow to: MALI_JM_HEAP_SLOTS_GROWN, or
-    * fewer once a slot's region could not be allocated
-    * (mali_jm_heap_take). Written under lock, never raised. */
+    * fewer on a GPU with few address bits (mali_jm_heap_init) and once a
+    * slot's region could not be allocated (mali_jm_heap_take). Written
+    * under lock, never raised. */
    uint32_t limit;
    /* The current window of submissions (the submit path only, under
     * dev->lock): how many there were, how many wrapped the ring, and the

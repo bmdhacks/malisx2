@@ -54,7 +54,12 @@ mali_jm_heap_init(struct mali_jm_device *jd)
    simple_mtx_init(&jd->heap.lock, mtx_plain);
    jd->heap.next = 0;
    jd->heap.count = MALI_JM_HEAP_SLOTS;
-   jd->heap.limit = MALI_JM_HEAP_SLOTS_GROWN;
+   /* The slots are kept until the device is destroyed, so all together they
+    * get at most half of the address space there is for memory; the rest is
+    * the application's. */
+   const uint64_t half = mali_kbase_jm_same_va_size(jd->kb) / 2;
+   jd->heap.limit = CLAMP(half / MALI_JM_HEAP_SLOT_SIZE, MALI_JM_HEAP_SLOTS,
+                          MALI_JM_HEAP_SLOTS_GROWN);
    jd->heap.win_len = jd->heap.win_hits = jd->heap.win_max = 0;
 }
 

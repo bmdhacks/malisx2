@@ -158,7 +158,8 @@ add_executable(struct mali_executable *out, uint32_t *n, const struct mali_shade
    if (!s)
       return;
    out[(*n)++] = (struct mali_executable){s, false, stages, name};
-   if (s->stage == MESA_SHADER_VERTEX && s->info.vs.secondary_enable)
+   /* From v12 on the vertex stage is one program. */
+   if (PAN_ARCH < 12 && s->stage == MESA_SHADER_VERTEX && s->info.vs.secondary_enable)
       out[(*n)++] = (struct mali_executable){s, true, stages, name};
 }
 
@@ -227,7 +228,7 @@ pipeline_get_executable_properties(struct vk_device *vk_dev, struct vk_pipeline 
          } else {
             VK_COPY_STR(props->name, exe[i].name);
             VK_COPY_STR(props->description,
-                        exe[i].s->stage == MESA_SHADER_VERTEX &&
+                        PAN_ARCH < 12 && exe[i].s->stage == MESA_SHADER_VERTEX &&
                               exe[i].s->info.vs.secondary_enable
                            ? "IDVS position shader of the vertex stage"
                            : exe[i].name);

@@ -1445,6 +1445,15 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
+   /* nir_lower_explicit_io keeps a buffer's index and the offset into it in
+    * one vector, and divergence is per vector: with an offset that differs
+    * per invocation, the non-uniform lowering below would put a loop around
+    * the access although every invocation uses the same buffer. Copy
+    * propagation separates the two. The folding is for the back end, which
+    * merges neighbouring loads only when their constant offsets are
+    * literals (nir_opt_load_store_vectorize). */
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
 
 #if PAN_ARCH >= 9
    if (rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
@@ -1519,6 +1528,8 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
                shared_type_info);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
+      /* Literal offsets, as for the buffers above. */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
    }
 
    if (nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {

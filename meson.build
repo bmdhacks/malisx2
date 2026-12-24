@@ -14,7 +14,7 @@
 project(
   'malisx2',
   ['c', 'cpp'],
-  version : '0.8.0',
+  version : '0.8.1',
   license : 'MIT',
   meson_version : '>= 1.7.0',
   default_options : [

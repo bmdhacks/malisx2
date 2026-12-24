@@ -363,19 +363,17 @@ fb_bounds(struct mali_render_state *r)
     * grows to them and a tile smaller than a superblock counts as one. */
    uint32_t tw, th;
    tile_dims(r->tile_size, &tw, &th);
-#if PAN_ARCH < 9
    /* pan_force_clean_write_on: tiles smaller than an AFBC superblock share
     * superblocks, which only compress right when every tile of the target
     * is written back, clean or not; the frame shaders then run on every
-    * tile (fix_frame_mode). Only several or wide targets make the v7 tile
-    * that small. */
+    * tile (fix_frame_mode). Only several or wide targets make the tile that
+    * small: more than 64 bytes of colour per pixel on v10 and v11. */
    if (tw < AFBC_BLOCK || th < AFBC_BLOCK) {
       for (unsigned i = 0; i < n; i++) {
          if (target_is_afbc(targets[i]) && targets[i]->store)
             targets[i]->always_write = true;
       }
    }
-#endif
    bool afbc_store = false;
    for (unsigned i = 0; i < n; i++)
       afbc_store |= target_is_afbc(targets[i]) && targets[i]->store;
